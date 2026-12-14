@@ -10,7 +10,7 @@ Reference project: [chasmlol/reflex2-framewarp-reshade](https://github.com/chasm
 
 ## Quick setup (one click)
 
-1. Download **`reflex2-framewarp-gta-v1.0.zip`** from
+1. Download **`reflex2-framewarp-gta-v1.1.zip`** from
    [Releases](https://github.com/charlie754/gta-reflex2-framewarp/releases) and extract it.
 2. Double-click **`install.bat`** — it hash-verifies the runtime, installs it into
    VODKA, sets `LARP_FRAME_WARP_WITH_FG=1` and turns `frame_warp = on`.

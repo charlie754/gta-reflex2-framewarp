@@ -14,7 +14,7 @@ One-click install of the NVIDIA Reflex 2 Frame Warp runtime into your VODKA runn
 
 ## Install (one click)
 
-1. On the repo's **Releases** page, download `reflex2-framewarp-gta-v1.0.zip` and
+1. On the repo's **Releases** page, download `reflex2-framewarp-gta-v1.1.zip` and
    extract it anywhere.
 2. Double-click **`install.bat`**. It verifies the runtime's SHA-256
    (`4CD0…93D2`, runtime 310.7.0), copies `nvngx_latewarp.dll` into VODKA's
