@@ -1,0 +1,6 @@
+# Local reference clones (upstream projects; linked from README.md, not vendored).
+reflex2-framewarp-reshade/
+larp-src/
+
+# Raw launch/verification logs contain absolute machine paths - never commit them.
+runtime/*.log
