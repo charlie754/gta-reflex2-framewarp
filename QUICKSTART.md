@@ -25,16 +25,19 @@ One-click install of the NVIDIA Reflex 2 Frame Warp runtime into your VODKA runn
 
 ## First run in game
 
+> **Warning:** **The screen will ghost while calibrating.** Keep moving the camera smoothly for a few seconds after loading until calibration finishes and the ghosting clears.
+
 - Launch GTA and move the camera for a few seconds so the calibrator trusts an axis.
 - **F9** (expanded): warp backend, GPU cost, latency shaved. **F10** status line:
-  live warp state (`calibrating camera...` until trusted).
+  live warp state (`calibrating; screen will ghost briefly` until trusted).
 - Telemetry every 5 s once warping: `%LOCALAPPDATA%\AmericasLauncher\logs\game.log`.
 
 ## A/B toggle
 
-- VODKA builds carrying the local Picture-page patch (README, "A/B toggling from
-  the F10 menu"): **F10 → Picture → Reflex 2 Frame Warp → off/on**, applied at
-  once. Stock VODKA hides the row — flip `frame_warp` in settings.ini and restart.
+- VODKA builds carrying `patches\vodka-v0.7.3-reflex2-v5.patch` (run
+  `powershell -ExecutionPolicy Bypass -File setup-framewarp.ps1 -ApplyPatch`, then
+  `cargo build --release --locked -p larp` inside VODKA): **F10 → Picture → Reflex 2 Frame Warp → off/on**,
+  applied at once. Stock VODKA hides the row — flip `frame_warp` in `settings.ini` and restart.
 
 ## Undo (one click)
 

@@ -1,0 +1,3406 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 80bf9ad..75c1a39 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -572,7 +572,7 @@ pub const SETTINGS: &[Setting] = &[
+     Setting {
+         key: "frame_warp",
+         page: Page::Picture,
+-        label: "Reflex 2 Frame Warp (Experimental)",
++        label: "Reflex 2 Frame Warp",
+         about: "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default.",
+         target: Target::FrameWarp,
+         choices: &[c("off", 0.0), c("on", 1.0)],
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 864d5c1..4cd0b04 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1236,6 +1236,19 @@ impl Presenting {
+     /// signals our fence behind it. False if there was no list or it did
+     /// not run.
+     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
++        self.run_gated(host, |list| {
++            record(list);
++            None
++        })
++    }
++
++    /// Runs `record` into a closed command list on the graphics queue, optionally
++    /// arming a Reflex 2 GPU Fence-Gate right before submission.
++    fn run_gated(
++        &mut self,
++        host: &Host,
++        record: impl FnOnce(&ID3D12GraphicsCommandList) -> Option<crate::framewarp::GateTicket>,
++    ) -> bool {
+         let finished = self.reap();
+         let index = match self.lists.iter().position(|l| l.sent <= finished) {
+             Some(i) => i,
+@@ -1263,12 +1276,13 @@ impl Presenting {
+             }
+         };
+         let own = &mut self.lists[index];
++        let mut ticket = None;
+         // SAFETY: the list's last run has finished and `record` records into an open list.
+         let recorded = unsafe {
+             (|| -> windows::core::Result<()> {
+                 own.allocator.Reset()?;
+                 own.list.Reset(&own.allocator, None)?;
+-                record(&own.list);
++                ticket = record(&own.list);
+                 own.list.Close()
+             })()
+         };
+@@ -1276,6 +1290,9 @@ impl Presenting {
+             tracing::warn!(%error, "frame generation: a list of ours did not record");
+             return false;
+         }
++        if let Some(ticket) = ticket {
++            crate::framewarp::arm_gpu_gate(host, ticket);
++        }
+         // The queue may have accepted the list before signaling failed.
+         // Its resources cannot be reclaimed without a completion fence.
+         if let Err(error) = host.run_own(&own.list, &self.fence, self.sent + 1) {
+@@ -1874,6 +1891,7 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
+ /// Streamline's frame generation off, its resources kept.
+ fn streamline_off() {
+     crate::streamline::dlssg(false, 1);
++    crate::framewarp::clear_post_fg_active();
+     SL_PRESENTS.store(0, Relaxed);
+     SL_EACH.store(0, Relaxed);
+     GENERATED_EACH.store(0, Relaxed);
+@@ -1980,6 +1998,7 @@ fn streamline_frame(
+         counter.fetch_add(1, Relaxed);
+         SL_PRESENTS.store(0, Relaxed);
+         *earlier = None;
++        crate::framewarp::clear_post_fg_active();
+         if SL_WAS_ON.swap(false, Relaxed) {
+             tracing::info!(reason, "DLSS frame generation: paused for frame");
+         }
+@@ -2063,12 +2082,16 @@ fn streamline_frame(
+     let stretch = size != window;
+     let mut tagged = false;
+     let mut warped_for_present: Option<ID3D12Resource> = None;
+-    let path = crate::framewarp::generation_path(p.field_refused);
++    let post_fg = crate::framewarp::post_fg_active_path();
++    let path = (!post_fg)
++        .then(|| crate::framewarp::generation_path(p.field_refused))
++        .flatten();
+     let mut work = crate::framewarp::WarpWork::default();
+     let mut field = p.warp_field.take();
+     let mut field_recorded = false;
+     let mut field_failed = false;
+-    let ran = p.run(host, |list| {
++    let ran = p.run_gated(host, |list| {
++        let mut gate_ticket = None;
+         // SAFETY: an open list of ours; the title's picture read where its
+         // layout holds a copy's read or bracketed to where one does; our
+         // picture and input copies in their states of rest, left in them.
+@@ -2091,7 +2114,7 @@ fn streamline_frame(
+                             view,
+                             consumed: inputs.consumed,
+                         };
+-                        crate::framewarp::record_warp(
++                        let t = crate::framewarp::record_warp(
+                             host,
+                             list,
+                             shown,
+@@ -2100,7 +2123,11 @@ fn streamline_frame(
+                             &fw_in,
+                             path,
+                             &mut work,
+-                        )
++                        );
++                        if t.is_some() {
++                            gate_ticket = work.ticket.take();
++                        }
++                        t
+                     });
+                     // After the first warp explicitly write a zero field on
+                     // still frames. Never recycle the preceding rotation.
+@@ -2160,6 +2187,7 @@ fn streamline_frame(
+                 extent: extent(f.size[0], f.size[1]),
+             }),
+         );
++        gate_ticket
+     });
+     let has_hudless = hudless.is_some();
+     p.retire(Box::new((hudless, inputs.copies.clone())));
+@@ -2222,6 +2250,18 @@ fn streamline_frame(
+         SL_EACH.store(active_count, Relaxed);
+         GENERATED_EACH.store(active_count, Relaxed);
+     }
++    let before = earlier.unwrap_or(view);
++    if post_fg {
++        let fw_in = crate::framewarp::WarpFrameInputs {
++            depth: inputs.copies.depth.clone(),
++            depth_size: inputs.render,
++            depth_inverted: inputs.depth_inverted,
++            reset,
++            view,
++            consumed: inputs.consumed,
++        };
++        crate::framewarp::publish_post_fg_frame(&before, &view, &fw_in, active_count + 1);
++    }
+     let continuous = continuous && focused && !changed && active_count == count;
+     *earlier = Some(view);
+     RESETS.fetch_add(u64::from(reset), Relaxed);
+@@ -2236,6 +2276,7 @@ fn streamline_frame(
+     // record it before F9 applies its post-rearm grace estimate.
+     SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
+     let (status, presented) = if let Some((status, presented, most)) = state {
++        crate::framewarp::set_post_fg_presented_each(presented);
+         // The panel's shown rate (F9) counts only the frames Streamline actually
+         // generated. Allow a brief post-rearm grace window (5 presents) so
+         // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
+diff --git a/crates/larp-gpu/src/framewarp.rs b/crates/larp-gpu/src/framewarp.rs
+index 4a9b202..5395d13 100644
+--- a/crates/larp-gpu/src/framewarp.rs
++++ b/crates/larp-gpu/src/framewarp.rs
+@@ -7,13 +7,23 @@
+ use std::collections::VecDeque;
+ use std::ffi::c_void;
+ use std::path::{Path, PathBuf};
+-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+-use std::sync::{Mutex, OnceLock};
++use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Arc, Condvar, Mutex, OnceLock};
+ use std::time::Instant;
+ 
++use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+-use windows::core::Interface;
++use windows::Win32::Graphics::Dxgi::{
++    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_PRESENT_TEST, DXGI_SWAP_CHAIN_DESC1,
++    DXGI_SWAP_CHAIN_FULLSCREEN_DESC, IDXGIFactory2, IDXGIFactory2_Vtbl, IDXGISwapChain,
++    IDXGISwapChain1_Vtbl, IDXGISwapChain3, IDXGISwapChain_Vtbl,
++};
++use windows::Win32::System::Threading::{
++    CreateEventW, GetCurrentThread, ResetEvent, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, WaitForSingleObject,
++};
++use windows::core::{HRESULT, Interface};
++use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, VirtualProtect};
+ 
+ use crate::dlssfg::View;
+ use crate::host::Host;
+@@ -56,7 +66,7 @@ impl Mode {
+     }
+ }
+ 
+-/// Active mode (off until selected in settings.ini).
++/// Active mode (`Off` by default unless `LARP_FRAME_WARP` overrides at launch).
+ static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
+ static ENV_INIT: OnceLock<CameraTuning> = OnceLock::new();
+ 
+@@ -82,9 +92,22 @@ impl CameraTuning {
+ 
+ /// Tunables (initialized once from `LARP_FRAME_WARP_*`, live-updatable).
+ static WITH_FG: AtomicBool = AtomicBool::new(false);
+-/// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
+-static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
++/// Default 8.0 deg with dynamic `Latewarp.MatrixBuffer` when FG is off.
++static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(8.0f32.to_bits());
++/// Default 3.5 deg for pre-DLSS-G fallback so Streamline optical flow remains stable.
++static FG_MAX_DEG_BITS: AtomicU32 = AtomicU32::new(3.5f32.to_bits());
++/// Default 8.0 deg when Post-MFG warps each presented frame directly before scanout.
++static POST_FG_MAX_DEG_BITS: AtomicU32 = AtomicU32::new(8.0f32.to_bits());
+ static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
++/// GPU Fence-Gate updates `Latewarp.MatrixBuffer` right before the warp executes.
++static USE_GPU_GATE: AtomicBool = AtomicBool::new(true);
++/// Warps every presented DLSS-G / MFG frame on Streamline's real swapchain before scanout.
++static USE_POST_FG: AtomicBool = AtomicBool::new(true);
++/// Post-MFG backend: default `false` uses clean depth-independent backward gather (zero ghosting);
++/// `LARP_FRAME_WARP_POST_FG_BACKEND=ngx` selects NGX feature 15 scatter path.
++static POST_FG_USE_NGX: AtomicBool = AtomicBool::new(false);
++/// Optional clamp below 2.0 deg to force single-pass gather kernel only.
++static GATHER_ONLY: AtomicBool = AtomicBool::new(false);
+ 
+ /// Lock states:
+ /// - `BLOCK_LOCKED`: set by `mouselook` when `LookInputBlock` locks camera look (cutscenes/minigames).
+@@ -109,10 +132,13 @@ fn look_locked() -> bool {
+ static LAST_GPU_US: AtomicU32 = AtomicU32::new(0);
+ static LAST_AGE_MS_X10: AtomicU32 = AtomicU32::new(0);
+ static LAST_WARP_DEG_X100: AtomicU32 = AtomicU32::new(0);
++static LAST_LATE_SHAVED_US: AtomicU32 = AtomicU32::new(0);
+ /// `0` = idle/armed, `1` = NVIDIA Reflex 2 (NGX) active.
+ static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(0);
+ static TRUSTED_NOW: AtomicBool = AtomicBool::new(false);
+ static WARPED_FRAMES: AtomicU64 = AtomicU64::new(0);
++static POST_FG_WARPED_FRAMES: AtomicU64 = AtomicU64::new(0);
++static GATED_FRAMES: AtomicU64 = AtomicU64::new(0);
+ static SKIPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Initializes optional tuning overrides from `LARP_FRAME_WARP*` environment variables once.
+@@ -133,12 +159,40 @@ fn camera_tuning() -> &'static CameraTuning {
+         {
+             MAX_DEG_BITS.store(deg.clamp(0.5, 15.0).to_bits(), Ordering::Relaxed);
+         }
++        if let Ok(v) = std::env::var("LARP_FRAME_WARP_FG_MAX_DEG")
++            && let Ok(deg) = v.trim().parse::<f32>()
++            && deg.is_finite()
++        {
++            FG_MAX_DEG_BITS.store(deg.clamp(0.5, 15.0).to_bits(), Ordering::Relaxed);
++        }
++        if let Ok(v) = std::env::var("LARP_FRAME_WARP_POST_FG_MAX_DEG")
++            && let Ok(deg) = v.trim().parse::<f32>()
++            && deg.is_finite()
++        {
++            POST_FG_MAX_DEG_BITS.store(deg.clamp(0.5, 20.0).to_bits(), Ordering::Relaxed);
++        }
+         if let Ok(v) = std::env::var("LARP_FRAME_WARP_INPUT_DELAY_MS")
+             && let Ok(ms) = v.trim().parse::<f32>()
+             && ms.is_finite()
+         {
+             INPUT_DELAY_MS_BITS.store(ms.clamp(0.0, 50.0).to_bits(), Ordering::Relaxed);
+         }
++        if let Ok(v) = std::env::var("LARP_FRAME_WARP_GATE") {
++            let off = matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "disabled");
++            USE_GPU_GATE.store(!off, Ordering::Relaxed);
++        }
++        if let Ok(v) = std::env::var("LARP_FRAME_WARP_POST_FG") {
++            let off = matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "disabled");
++            USE_POST_FG.store(!off, Ordering::Relaxed);
++        }
++        if let Ok(v) = std::env::var("LARP_FRAME_WARP_POST_FG_BACKEND") {
++            let use_ngx = v.trim().eq_ignore_ascii_case("ngx");
++            POST_FG_USE_NGX.store(use_ngx, Ordering::Relaxed);
++        }
++        if let Ok(v) = std::env::var("LARP_FRAME_WARP_GATHER_ONLY") {
++            let on = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
++            GATHER_ONLY.store(on, Ordering::Relaxed);
++        }
+         let orbit = std::env::var("LARP_FRAME_WARP_ORBIT").ok();
+         let pitch = std::env::var("LARP_FRAME_WARP_PITCH").ok();
+         let tuning = CameraTuning::parse(orbit.as_deref(), pitch.as_deref());
+@@ -271,15 +325,23 @@ pub fn status() -> String {
+         return "nvngx_latewarp.dll not found (place in dlss/ or streamline/)".to_owned();
+     }
+     if !TRUSTED_NOW.load(Ordering::Relaxed) {
+-        return "NVIDIA Reflex 2 (calibrating camera...)".to_owned();
++        return "NVIDIA Reflex 2 (calibrating; screen will ghost briefly)".to_owned();
+     }
+     let gpu_us = LAST_GPU_US.load(Ordering::Relaxed);
+     let age = LAST_AGE_MS_X10.load(Ordering::Relaxed) as f32 / 10.0;
+     let deg = LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0;
+-    if gpu_us > 0 {
+-        format!("NVIDIA Reflex 2 (NGX) | {gpu_us} us GPU | input age {age:.1} ms | {deg:.2} deg")
++    let shaved_ms = LAST_LATE_SHAVED_US.load(Ordering::Relaxed) as f32 / 1000.0;
++    let tag = if post_fg_active() {
++        "NVIDIA Reflex 2 (Post-MFG)"
++    } else {
++        "NVIDIA Reflex 2 (NGX)"
++    };
++    if gpu_us > 0 && shaved_ms > 0.05 {
++        format!("{tag} | {gpu_us} us GPU | age {age:.1} ms | gate +{shaved_ms:.1} ms | {deg:.2} deg")
++    } else if gpu_us > 0 {
++        format!("{tag} | {gpu_us} us GPU | input age {age:.1} ms | {deg:.2} deg")
+     } else {
+-        "NVIDIA Reflex 2 (NGX)".to_owned()
++        tag.to_owned()
+     }
+ }
+ 
+@@ -293,6 +355,13 @@ const STICK_SCALE: f64 = 1_000_000.0;
+ /// Monotonic cumulative shaped right-stick integral (`sx * dt`, `sy * dt` * `STICK_SCALE`).
+ static LIVE_STICK_X: AtomicI64 = AtomicI64::new(0);
+ static LIVE_STICK_Y: AtomicI64 = AtomicI64::new(0);
++/// Lock-free snapshots for the GPU Fence-Gate watcher thread.
++static LIVE_MOUSE_X: AtomicI64 = AtomicI64::new(0);
++static LIVE_MOUSE_Y: AtomicI64 = AtomicI64::new(0);
++static LAST_INPUT_NS: AtomicU64 = AtomicU64::new(0);
++static STICK_LAST_TS_NS: AtomicU64 = AtomicU64::new(0);
++static STICK_RX_BITS: AtomicU32 = AtomicU32::new(0);
++static STICK_RY_BITS: AtomicU32 = AtomicU32::new(0);
+ 
+ static EPOCH: OnceLock<Instant> = OnceLock::new();
+ 
+@@ -340,9 +409,15 @@ pub fn record_mouse_counts(dx: i32, dy: i32) {
+     if !active() || (dx == 0 && dy == 0) || look_locked() {
+         return;
+     }
++    let ts = now_ns();
++    LAST_INPUT_NS.store(ts, Ordering::Release);
+     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+     let (x, y) = tracker.live_mouse;
+-    tracker.push_mouse(now_ns(), x + i64::from(dx), y + i64::from(dy));
++    let nx = x + i64::from(dx);
++    let ny = y + i64::from(dy);
++    tracker.push_mouse(ts, nx, ny);
++    LIVE_MOUSE_X.store(nx, Ordering::Release);
++    LIVE_MOUSE_Y.store(ny, Ordering::Release);
+ }
+ 
+ pub fn mark_input_consumed(scale: [f32; 2]) {
+@@ -392,16 +467,33 @@ pub fn record_stick(rx: f32, ry: f32) {
+         return;
+     }
+     let ts = now_ns();
++    if rx.abs() > 0.08 || ry.abs() > 0.08 {
++        LAST_INPUT_NS.store(ts, Ordering::Release);
++    }
+     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+     let (sx, sy) = tracker.integrate_stick(ts, rx, ry);
+-    tracker.consumed.stick_x = sx;
+-    tracker.consumed.stick_y = sy;
+-    tracker.consumed.stick_ts = ts;
++    if tracker.consumed.stick_ts == 0 {
++        tracker.consumed.stick_x = sx;
++        tracker.consumed.stick_y = sy;
++        tracker.consumed.stick_ts = ts;
++    }
++}
++
++/// Called from `larp-hle::modules::gameinput` when the game's `GetCurrentReading`
++/// consumes the latest gamepad reading, establishing an exact stick watermark.
++#[inline]
++pub fn mark_stick_consumed() {
++    if !active() {
++        return;
++    }
++    let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
++    (tracker.consumed.stick_x, tracker.consumed.stick_y) = tracker.live_stick;
++    tracker.consumed.stick_ts = now_ns();
+ }
+ 
+ /// Radial deadzone + gentle quadratic curve for analog stick input.
+ fn stick_curve(rx: f32, ry: f32) -> (f64, f64) {
+-    const DEADZONE: f64 = 0.12;
++    const DEADZONE: f64 = 0.08;
+     let x = f64::from(rx);
+     let y = f64::from(ry);
+     let mag = (x * x + y * y).sqrt();
+@@ -427,6 +519,10 @@ pub(crate) struct AxisCalibrator {
+     /// Learned radians per input unit (signed: automatically captures axis sign & Y-invert).
+     per_unit: f64,
+     known: bool,
++    /// True when seeded with exact game `mouselook` rad/count sensitivity.
++    seeded: bool,
++    /// True for analog stick axes (fast 4-sample convergence + 3P easing resilience).
++    is_stick: bool,
+     window: [f64; CAL_WINDOW],
+     count: usize,
+     next: usize,
+@@ -438,9 +534,19 @@ pub(crate) struct AxisCalibrator {
+ 
+ impl AxisCalibrator {
+     fn new(min_delta: f64, max_delta: f64, min_abs_per_unit: f64) -> Self {
++        Self::with_kind(min_delta, max_delta, min_abs_per_unit, false)
++    }
++
++    fn new_stick(min_delta: f64, max_delta: f64, min_abs_per_unit: f64) -> Self {
++        Self::with_kind(min_delta, max_delta, min_abs_per_unit, true)
++    }
++
++    fn with_kind(min_delta: f64, max_delta: f64, min_abs_per_unit: f64, is_stick: bool) -> Self {
+         Self {
+             per_unit: 0.0,
+             known: false,
++            seeded: false,
++            is_stick,
+             window: [0.0; CAL_WINDOW],
+             count: 0,
+             next: 0,
+@@ -464,17 +570,20 @@ impl AxisCalibrator {
+     }
+ 
+     fn reset(&mut self) {
+-        *self = Self::new(self.min_delta, self.max_delta, self.min_abs_per_unit);
++        *self = Self::with_kind(self.min_delta, self.max_delta, self.min_abs_per_unit, self.is_stick);
+     }
+ 
+     fn observe_mouse(&mut self, delta: f64, angle: f64, scale: f64, old: f64) {
+-        if (delta != 0.0 || self.known) && scale.is_finite() && scale.abs() >= self.min_abs_per_unit
+-            && (!self.known || (scale - old).abs() > 0.04 * old.abs())
++        if (delta != 0.0 || self.known)
++            && scale.is_finite()
++            && scale.abs() >= self.min_abs_per_unit
++            && (!self.known || !self.seeded || (scale - old).abs() > 0.04 * old.abs())
+         {
+             self.reset();
+             self.per_unit = scale;
+             self.known = true;
+-            self.trust = 5;
++            self.seeded = true;
++            self.trust = TRUST_ON;
+         }
+         self.measure(delta, angle);
+     }
+@@ -488,43 +597,55 @@ impl AxisCalibrator {
+     /// Updates calibration from one observed frame transition (`delta` input units
+     /// produced `angle` radians of camera rotation).
+     pub(crate) fn measure(&mut self, delta: f64, angle: f64) {
++        let trust_floor = if self.seeded || (self.is_stick && self.known) {
++            TRUST_ON
++        } else {
++            0
++        };
+         if delta.abs() < 1e-9 {
+             // Camera turned on its own (cutscene, auto-center, vehicle, smoothing tail).
+             if angle.abs() > 0.01 {
+-                self.trust = (self.trust - TRUST_CUT).max(0);
++                self.trust = (self.trust - TRUST_CUT).max(trust_floor);
+             }
+             return;
+         }
+         if self.known {
+             let told = self.per_unit * delta;
+             let off = (angle - told).abs();
+-            // Tolerance: up to 1.5 units + 20% of predicted turn (allows minor frame jitter
+-            // while rejecting wrong sensitivity, ADS zoom changes, or heavy 3P lag).
+-            let tol = (1.5 * self.per_unit.abs()).min(0.0025) + 0.20 * told.abs();
++            // Tolerance: 20% for mouse, 45% for stick (handles RAGE 3P ramp/ease cleanly).
++            let ratio = if self.is_stick { 0.45 } else { 0.20 };
++            let tol = (1.5 * self.per_unit.abs()).min(0.0025) + ratio * told.abs();
+             if off <= tol {
+                 self.trust = (self.trust + 1).min(TRUST_MOST);
+             } else {
+-                self.trust = (self.trust - TRUST_CUT).max(0);
++                self.trust = (self.trust - TRUST_CUT).max(trust_floor);
+             }
+         }
+-        if delta.abs() < self.min_delta || delta.abs() > self.max_delta {
++        let min_samples = if self.is_stick { 4 } else { CAL_MIN_SAMPLES };
++        if self.seeded || delta.abs() < self.min_delta || delta.abs() > self.max_delta {
+             return;
+         }
+         self.window[self.next] = angle / delta;
+         self.next = (self.next + 1) % CAL_WINDOW;
+         self.count = (self.count + 1).min(CAL_WINDOW);
+-        if self.count < CAL_MIN_SAMPLES {
++        if self.count < min_samples {
+             return;
+         }
+         let mut sorted = [0.0f64; CAL_WINDOW];
+         sorted[..self.count].copy_from_slice(&self.window[..self.count]);
+         sorted[..self.count].sort_by(f64::total_cmp);
+         let middle = sorted[self.count / 2];
++        let agg_tol = if self.is_stick { 0.35 } else { 0.15 };
+         let agree = sorted[..self.count]
+             .iter()
+-            .filter(|&&v| (v - middle).abs() <= 0.15 * middle.abs())
++            .filter(|&&v| (v - middle).abs() <= agg_tol * middle.abs())
+             .count();
+-        if middle.abs() >= self.min_abs_per_unit && agree * 10 >= self.count * 6 {
++        let ok_agree = if self.is_stick {
++            agree * 10 >= self.count * 5
++        } else {
++            agree * 10 >= self.count * 6
++        };
++        if middle.abs() >= self.min_abs_per_unit && ok_agree {
+             // A smoothed camera can lag input by several frames. Do not let
+             // that transient reverse a known mouse axis or amplify it wildly.
+             if self.known && self.min_delta >= 1.0 && !(0.15..=3.0).contains(&(middle / self.per_unit)) {
+@@ -532,6 +653,9 @@ impl AxisCalibrator {
+             }
+             self.per_unit = middle;
+             self.known = true;
++            if self.is_stick {
++                self.trust = self.trust.max(TRUST_ON);
++            }
+         }
+     }
+ }
+@@ -547,10 +671,11 @@ struct PoseTracker {
+     tuning: CameraTuning,
+     consumed: ConsumedInput,
+     live_mouse: (i64, i64),
++    live_stick: (i64, i64),
++    live_stick_seen: bool,
+     correction: [f64; 2],
+     orbit: Orbit,
+     latest: Option<(View, ConsumedInput)>,
+-    budget: f64,
+     mouse_history: VecDeque<MouseSample>,
+     stick_last_ts_ns: u64,
+     stick_rx: f32,
+@@ -572,18 +697,19 @@ impl PoseTracker {
+             tuning,
+             consumed: ConsumedInput::default(),
+             live_mouse: (0, 0),
++            live_stick: (0, 0),
++            live_stick_seen: false,
+             correction: [0.0; 2],
+             orbit: Orbit::default(),
+             latest: None,
+-            budget: 0.7,
+             mouse_history: VecDeque::with_capacity(512),
+             stick_last_ts_ns: 0,
+             stick_rx: 0.0,
+             stick_ry: 0.0,
+             mouse_yaw: AxisCalibrator::new(6.0, 4000.0, 2e-5),
+             mouse_pitch: AxisCalibrator::new(6.0, 4000.0, 2e-5),
+-            stick_yaw: AxisCalibrator::new(0.004, 1.0, 0.25),
+-            stick_pitch: AxisCalibrator::new(0.004, 1.0, 0.25),
++            stick_yaw: AxisCalibrator::new_stick(0.004, 1.0, 0.25),
++            stick_pitch: AxisCalibrator::new_stick(0.004, 1.0, 0.25),
+             prev_view: None,
+             prev_consumed: None,
+         }
+@@ -615,27 +741,26 @@ impl PoseTracker {
+         let prev_ry = self.stick_ry;
+         self.stick_rx = rx;
+         self.stick_ry = ry;
++        self.live_stick_seen = true;
++        STICK_LAST_TS_NS.store(ts_ns, Ordering::Release);
++        STICK_RX_BITS.store(rx.to_bits(), Ordering::Release);
++        STICK_RY_BITS.store(ry.to_bits(), Ordering::Release);
+         if prev_ts == 0 || ts_ns <= prev_ts {
+-            return (
+-                LIVE_STICK_X.load(Ordering::Acquire),
+-                LIVE_STICK_Y.load(Ordering::Acquire),
+-            );
++            return self.live_stick;
+         }
+         let dt = ((ts_ns - prev_ts) as f64 * 1e-9).min(0.05);
+         let (sx, sy) = stick_curve(prev_rx, prev_ry);
+         let dx = (sx * dt * STICK_SCALE).round() as i64;
+         let dy = (sy * dt * STICK_SCALE).round() as i64;
+-        let nx = if dx != 0 {
+-            LIVE_STICK_X.fetch_add(dx, Ordering::AcqRel) + dx
+-        } else {
+-            LIVE_STICK_X.load(Ordering::Acquire)
+-        };
+-        let ny = if dy != 0 {
+-            LIVE_STICK_Y.fetch_add(dy, Ordering::AcqRel) + dy
+-        } else {
+-            LIVE_STICK_Y.load(Ordering::Acquire)
+-        };
+-        (nx, ny)
++        self.live_stick.0 += dx;
++        self.live_stick.1 += dy;
++        if dx != 0 {
++            LIVE_STICK_X.fetch_add(dx, Ordering::AcqRel);
++        }
++        if dy != 0 {
++            LIVE_STICK_Y.fetch_add(dy, Ordering::AcqRel);
++        }
++        self.live_stick
+     }
+ 
+     fn reset_prediction(&mut self) {
+@@ -653,14 +778,34 @@ impl PoseTracker {
+         self.reset_prediction();
+     }
+ 
+-    fn predict(&mut self, view: &View, c: ConsumedInput, now: u64, delay: u64, reset: bool) -> Prediction {
++    #[cfg_attr(not(test), allow(dead_code))]
++    fn predict(
++        &mut self,
++        view: &View,
++        c: ConsumedInput,
++        now: u64,
++        delay: u64,
++        reset: bool,
++    ) -> Prediction {
++        self.predict_for(view, c, now, delay, reset, false)
++    }
++
++    fn predict_for(
++        &mut self,
++        view: &View,
++        c: ConsumedInput,
++        now: u64,
++        delay: u64,
++        reset: bool,
++        fg_active: bool,
++    ) -> Prediction {
+         let prev = self.prev_view.zip(self.prev_consumed);
+         self.prev_view = Some(*view);
+         self.prev_consumed = Some(c);
+         let Some((v, p)) = prev else { return Prediction::default() };
+         let (yaw, pitch, jump) = observed_camera_delta(&v, view);
+         let dt = c.frame_ns.saturating_sub(p.frame_ns);
+-        if reset || !c.compatible(p) || dt == 0 || dt > 120_000_000
++        if reset || !c.compatible(p) || dt == 0 || dt > 300_000_000
+             || yaw.hypot(pitch) > 0.61 || jump > 6.0 || (v.fov - view.fov).abs() > 0.12
+             || dot3(axis(&v, 1), axis(view, 1)) < 0.9
+         {
+@@ -688,20 +833,25 @@ impl PoseTracker {
+         let newer = self.latest.filter(|(n, b)| {
+             let (x, y, d) = observed_camera_delta(view, n);
+             delay == 0 && b.compatible(c) && b.frame_ns > c.frame_ns && b.frame_ns <= now
+-                && b.frame_ns - c.frame_ns < 55_000_000 && (n.fov - view.fov).abs() < 0.015
++                && b.frame_ns - c.frame_ns < 85_000_000 && (n.fov - view.fov).abs() < 0.015
+                 && (b.mouse_x != c.mouse_x || b.mouse_y != c.mouse_y || b.stick_x != c.stick_x || b.stick_y != c.stick_y)
+-                && x.hypot(y) < 0.15 && d < 0.6 && dot3(axis(n, 1), axis(view, 1)) > 0.99
++                && x.hypot(y) < 0.25 && d < 0.6 && dot3(axis(n, 1), axis(view, 1)) > 0.99
+         });
+-        let (base, b) = newer.unwrap_or((*view, c));
+-        let (lx, ly, _) = observed_camera_delta(view, &base);
++        let (_base, b) = newer.unwrap_or((*view, c));
++        let (lx, ly, _) = observed_camera_delta(view, &_base);
+         let (mx, my) = if delay == 0 { self.live_mouse } else { self.live_mouse_at(now.saturating_sub(delay), b) };
+         let remaining = [(mx - b.mouse_x) as f64, (my - b.mouse_y) as f64];
+-        let mut pad = [(self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE,
+-                       (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE];
++        let stick_live = if self.live_stick_seen {
++            self.live_stick
++        } else {
++            (self.consumed.stick_x, self.consumed.stick_y)
++        };
++        let mut pad = [(stick_live.0 - b.stick_x) as f64 / STICK_SCALE,
++                       (stick_live.1 - b.stick_y) as f64 / STICK_SCALE];
+         let elapsed = now.saturating_sub(self.stick_last_ts_ns);
+-        if self.stick_last_ts_ns != 0 && elapsed < 50_000_000 {
++        if self.stick_last_ts_ns != 0 && elapsed < 100_000_000 {
+             let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+-            let seconds = elapsed.min(35_000_000) as f64 * 1e-9;
++            let seconds = elapsed.min(80_000_000) as f64 * 1e-9;
+             pad[0] += sx * seconds;
+             pad[1] += sy * seconds;
+         }
+@@ -710,45 +860,56 @@ impl PoseTracker {
+         let (axes, units, ts) = if use_mouse {
+             ([&self.mouse_yaw, &self.mouse_pitch], remaining, b.mouse_ts)
+         } else {
+-            // Scale both the unconsumed polls and the held stick's extrapolation.
+-            // The newer viewport's measured pitch (ly) must survive even at zero.
+             pad[1] *= self.tuning.stick_pitch;
+             ([&self.stick_yaw, &self.stick_pitch], pad, b.stick_ts)
+         };
++        let mut scales = [axes[0].weighted_scale(), axes[1].weighted_scale()];
++        if !use_mouse {
++            scales[1] *= self.tuning.stick_pitch;
++        }
+         let mut raw = [lx, ly];
+-        if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
++        if ts > 0 && now.saturating_sub(ts) < 400_000_000 {
+             for i in 0..2 {
+                 raw[i] += axes[i].weighted_scale() * units[i];
+             }
+         }
+-        // Reduce the spatial budget at longer native frame intervals. Smooth
+-        // changes to the correction, never the underlying rendered camera.
+-        let seconds = dt as f64 * 1e-9;
+-        let response = if c.first { 0.006 } else if c.vehicle { 0.022 } else { 0.013 };
+-        let alpha = 1.0 - (-seconds / response).exp();
+-        let time_gain = (0.0167 / seconds).clamp(0.45, 1.0);
+-        self.budget += (time_gain - self.budget) * 0.2;
+-        let profile = if c.first { 1.0 } else if c.vehicle { 0.36 } else { 0.68 };
+-        let zoom = (view.fov as f64 / 0.95).clamp(0.45, 1.0);
+-        let limit = (f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)) as f64).to_radians()
+-            * profile * self.budget * zoom;
++        // Apply immediate radial clamping with zero temporal low-pass lag:
++        // dynamically updated `Latewarp.MatrixBuffer` handles angles > 2 deg cleanly.
++        let base_deg = if fg_active {
++            f32::from_bits(FG_MAX_DEG_BITS.load(Ordering::Relaxed))
++        } else {
++            f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed))
++        };
++        let base_deg = if GATHER_ONLY.load(Ordering::Relaxed) {
++            base_deg.min(1.85)
++        } else {
++            base_deg
++        };
++        let profile = if c.first { 1.0 } else if c.vehicle { 0.65 } else { 0.90 };
++        let zoom = (view.fov as f64 / 0.95).clamp(0.70, 1.0);
++        let limit = (base_deg as f64).to_radians() * profile * zoom;
+         let goal = radial_clamp(raw, limit);
+-        for i in 0..2 {
+-            let old = self.correction[i];
+-            let weight = if old * goal[i] < 0.0 || goal[i] == 0.0 { alpha.max(0.88) } else { alpha };
+-            self.correction[i] += (goal[i] - old) * weight;
+-        }
+-        let mag = self.correction[0].hypot(self.correction[1]);
+-        if mag > limit {
+-            self.correction = self.correction.map(|x| x * limit / mag);
+-        }
++        self.correction = goal;
+         let trusted = newer.is_some()
+             || [&self.mouse_yaw, &self.mouse_pitch, &self.stick_yaw].iter().any(|a| a.weighted_scale() != 0.0)
+             || (self.tuning.stick_pitch > 0.0 && self.stick_pitch.weighted_scale() != 0.0);
+-        // At zero, rotate in place. orbit_view still limits the resulting shift to 5 cm.
+-        Prediction { turn: self.correction, radius: self.orbit.effective() * self.tuning.orbit, trusted,
+-            age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
+-            observed, error, raw, newer: newer.is_some() }
++        let lately_active = delay == 0 && now.saturating_sub(LAST_INPUT_NS.load(Ordering::Acquire)) < 400_000_000;
++        Prediction {
++            turn: self.correction,
++            radius: self.orbit.effective() * self.tuning.orbit,
++            trusted,
++            age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(400.0) },
++            observed,
++            error,
++            raw,
++            newer: newer.is_some(),
++            base_consumed: b,
++            base_turn: [lx, ly],
++            scales,
++            use_mouse,
++            limit,
++            lately_active,
++        }
+     }
+ }
+ 
+@@ -779,6 +940,12 @@ struct Prediction {
+     error: [f64; 2],
+     raw: [f64; 2],
+     newer: bool,
++    base_consumed: ConsumedInput,
++    base_turn: [f64; 2],
++    scales: [f64; 2],
++    use_mouse: bool,
++    limit: f64,
++    lately_active: bool,
+ }
+ 
+ fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
+@@ -890,7 +1057,7 @@ pub(crate) fn soft_clamp(x: f64, limit: f64) -> f64 {
+     if limit <= 0.0 {
+         return 0.0;
+     }
+-    let knee = limit * 0.75;
++    let knee = limit * 0.85;
+     let a = x.abs();
+     if a <= knee {
+         x
+@@ -983,6 +1150,62 @@ fn to_f32_16(m: &[[f64; 4]; 4]) -> [f32; 16] {
+     out
+ }
+ 
++/// Builds the 32-float `Latewarp.MatrixBuffer` payload matching `nvngx_latewarp.dll`:
++/// `[0..16] = clip_target -> clip_rendered`, `[16..32] = clip_rendered -> clip_target`.
++pub(crate) fn build_matrix_buffer(target: &View, rendered: &View) -> [f32; 32] {
++    let forward = to_f32_16(&target.clip_to_clip_of(rendered));
++    let inverse = to_f32_16(&rendered.clip_to_clip_of(target));
++    let mut out = [0.0f32; 32];
++    out[..16].copy_from_slice(&forward);
++    out[16..].copy_from_slice(&inverse);
++    out
++}
++
++/// Interpolates orientation (yaw + pitch) and position between `before` and `cur`
++/// at normalized fraction `frac` in `0.0..=1.0`, returning an orthonormal [`View`]
++/// with `cur`'s projection.
++pub(crate) fn interpolate_view(before: &View, cur: &View, frac: f64) -> View {
++    let t = frac.clamp(0.0, 1.0);
++    let (dyaw, dpitch, _) = observed_camera_delta(before, cur);
++    let right0 = [before.to_world[0][0], before.to_world[0][1], before.to_world[0][2]];
++    let back0 = [before.to_world[2][0], before.to_world[2][1], before.to_world[2][2]];
++    let fwd0 = [-back0[0], -back0[1], -back0[2]];
++    let w_up = [0.0, 0.0, 1.0];
++    let right1 = norm3(rotate_axis(right0, w_up, -dyaw * t));
++    let fwd1 = norm3(rotate_axis(fwd0, w_up, -dyaw * t));
++    let cur_pitch = dot3(fwd1, w_up).clamp(-1.0, 1.0).asin();
++    const MAX_PITCH: f64 = 1.48;
++    let bound = MAX_PITCH.max(cur_pitch.abs());
++    let clamped_dp = (cur_pitch + dpitch * t).clamp(-bound, bound) - cur_pitch;
++    let fwd2 = norm3(rotate_axis(fwd1, right1, clamped_dp));
++    let up2 = norm3(cross3(right1, fwd2));
++    let right2 = norm3(cross3(fwd2, up2));
++    let back2 = [-fwd2[0], -fwd2[1], -fwd2[2]];
++    let pos = std::array::from_fn(|i| before.to_world[3][i] + (cur.to_world[3][i] - before.to_world[3][i]) * t);
++    let to_world = [
++        [right2[0], right2[1], right2[2], 0.0],
++        [up2[0], up2[1], up2[2], 0.0],
++        [back2[0], back2[1], back2[2], 0.0],
++        [pos[0], pos[1], pos[2], 1.0],
++    ];
++    let from_world = [
++        [right2[0], up2[0], back2[0], 0.0],
++        [right2[1], up2[1], back2[1], 0.0],
++        [right2[2], up2[2], back2[2], 0.0],
++        [-dot3(pos, right2), -dot3(pos, up2), -dot3(pos, back2), 1.0],
++    ];
++    View {
++        to_world,
++        from_world,
++        to_clip: cur.to_clip,
++        from_clip: cur.from_clip,
++        near: cur.near,
++        far: cur.far,
++        fov: cur.fov,
++        aspect: cur.aspect,
++    }
++}
++
+ // ============================================================================
+ // 3. NVIDIA Reflex 2 (`nvngx_latewarp.dll`) Discovery & Direct NGX Backend
+ // ============================================================================
+@@ -1122,6 +1345,40 @@ impl NgxLatewarpState {
+         depth_inverted: bool,
+         target: &View,
+         rendered: &View,
++    ) -> bool {
++        self.evaluate_ex(
++            list,
++            hudless,
++            depth,
++            output,
++            None,
++            None,
++            false,
++            None,
++            out_size,
++            depth_size,
++            depth_inverted,
++            target,
++            rendered,
++        )
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn evaluate_ex(
++        &mut self,
++        list: &ID3D12GraphicsCommandList,
++        hudless: &ID3D12Resource,
++        depth: &ID3D12Resource,
++        output: &ID3D12Resource,
++        backbuffer: Option<&ID3D12Resource>,
++        ui_color_alpha: Option<&ID3D12Resource>,
++        premultiply_ui_alpha: bool,
++        matrix_buf: Option<&ID3D12Resource>,
++        out_size: [u32; 2],
++        depth_size: [u32; 2],
++        depth_inverted: bool,
++        target: &View,
++        rendered: &View,
+     ) -> bool {
+         if self.failed {
+             return false;
+@@ -1169,22 +1426,39 @@ impl NgxLatewarpState {
+             );
+         }
+ 
+-        // Populate the 4 row-major camera matrices and leave `Latewarp.MatrixBuffer`
+-        // null so `nvngx_latewarp.dll` selects Kernel D (clean single-pass gather,
+-        // no scatter holes or blue-noise dither) whenever rotation < 2.0 deg.
++        // Populate both the 4 camera matrices and the dynamic `Latewarp.MatrixBuffer`
++        // upload resource (updated right before GPU execution by `GpuLateGate`).
+         self.mats[0] = to_f32_16(&target.from_world);
+         self.mats[1] = to_f32_16(&target.to_clip);
+         self.mats[2] = to_f32_16(&rendered.from_world);
+         self.mats[3] = to_f32_16(&rendered.to_clip);
+ 
++        let has_ui = backbuffer.is_some() && ui_color_alpha.is_some();
+         map.set_resource(c"Latewarp.HudlessColor", hudless.as_raw());
+         map.set_resource(c"Depth", depth.as_raw());
+         map.set_resource(c"Output", output.as_raw());
+-        map.set_resource(c"Latewarp.Backbuffer", std::ptr::null_mut());
+-        map.set_resource(c"Latewarp.UIColorAlpha", std::ptr::null_mut());
++        map.set_resource(
++            c"Latewarp.Backbuffer",
++            if has_ui {
++                backbuffer.map_or(std::ptr::null_mut(), |r| r.as_raw())
++            } else {
++                std::ptr::null_mut()
++            },
++        );
++        map.set_resource(
++            c"Latewarp.UIColorAlpha",
++            if has_ui {
++                ui_color_alpha.map_or(std::ptr::null_mut(), |r| r.as_raw())
++            } else {
++                std::ptr::null_mut()
++            },
++        );
+         map.set_resource(c"MotionVectors", std::ptr::null_mut());
+         map.set_resource(c"Latewarp.NoWarpMask", std::ptr::null_mut());
+-        map.set_resource(c"Latewarp.MatrixBuffer", std::ptr::null_mut());
++        map.set_pointer(
++            c"Latewarp.MatrixBuffer",
++            matrix_buf.map_or(std::ptr::null(), |r| r.as_raw().cast()),
++        );
+ 
+         map.set_pointer(c"Latewarp.WorldToViewMatrix", self.mats[0].as_ptr().cast());
+         map.set_pointer(c"Latewarp.ViewToClipMatrix", self.mats[1].as_ptr().cast());
+@@ -1232,11 +1506,30 @@ impl NgxLatewarpState {
+             depth_size[0],
+             depth_size[1],
+         );
++        set_rect(
++            c"Latewarp.Backbuffer.Subrect.Base.X",
++            c"Latewarp.Backbuffer.Subrect.Base.Y",
++            c"Latewarp.Backbuffer.Subrect.Width",
++            c"Latewarp.Backbuffer.Subrect.Height",
++            out_size[0],
++            out_size[1],
++        );
++        set_rect(
++            c"Latewarp.UIColorAlpha.Subrect.Base.X",
++            c"Latewarp.UIColorAlpha.Subrect.Base.Y",
++            c"Latewarp.UIColorAlpha.Subrect.Width",
++            c"Latewarp.UIColorAlpha.Subrect.Height",
++            out_size[0],
++            out_size[1],
++        );
+ 
+         map.set_i32(c"Latewarp.DepthInverted", i32::from(depth_inverted));
+         map.set_i32(c"Latewarp.IsRenderedFrame", 0);
+         map.set_u32(c"Latewarp.EvalFlags", 0);
+-        map.set_u32(c"Latewarp.UsePremultiplyUIAlpha", 0);
++        map.set_u32(
++            c"Latewarp.UsePremultiplyUIAlpha",
++            u32::from(has_ui && premultiply_ui_alpha),
++        );
+         self.frame_id = self.frame_id.wrapping_add(1);
+         map.set_u32(c"Latewarp.FrameID", self.frame_id);
+ 
+@@ -1286,6 +1579,16 @@ unsafe impl Send for GpuTimer {}
+ impl GpuTimer {
+     fn new(host: &Host) -> Option<Self> {
+         let freq = host.graphics_timestamp_frequency()?;
++        Self::new_with_freq(&host.device, freq)
++    }
++
++    fn new_on_queue(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Option<Self> {
++        // SAFETY: valid D3D12 queue timestamp frequency query.
++        let freq = unsafe { queue.GetTimestampFrequency().ok()? };
++        (freq > 0).then(|| Self::new_with_freq(device, freq)).flatten()
++    }
++
++    fn new_with_freq(device: &ID3D12Device, freq: u64) -> Option<Self> {
+         let qdesc = D3D12_QUERY_HEAP_DESC {
+             Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+             Count: 2,
+@@ -1293,7 +1596,7 @@ impl GpuTimer {
+         };
+         let mut heap: Option<ID3D12QueryHeap> = None;
+         // SAFETY: valid device & query heap desc.
+-        unsafe { host.device.CreateQueryHeap(&qdesc, &mut heap) }.ok()?;
++        unsafe { device.CreateQueryHeap(&qdesc, &mut heap) }.ok()?;
+         let heap = heap?;
+         let rheap = D3D12_HEAP_PROPERTIES {
+             Type: D3D12_HEAP_TYPE_READBACK,
+@@ -1316,7 +1619,7 @@ impl GpuTimer {
+         let mut readback: Option<ID3D12Resource> = None;
+         // SAFETY: plain readback buffer creation & persistent map.
+         unsafe {
+-            host.device.CreateCommittedResource(
++            device.CreateCommittedResource(
+                 &rheap,
+                 D3D12_HEAP_FLAG_NONE,
+                 &rdesc,
+@@ -1386,10 +1689,310 @@ pub(crate) struct WarpFrameInputs {
+     pub(crate) consumed: ConsumedInput,
+ }
+ 
++const GATE_SLOTS: usize = 8;
++
++struct WinEvent(HANDLE);
++// SAFETY: Win32 event HANDLEs may be owned and waited on from the watcher thread.
++unsafe impl Send for WinEvent {}
++impl Drop for WinEvent {
++    fn drop(&mut self) {
++        if !self.0.is_invalid() {
++            // SAFETY: valid event handle created with CreateEventW.
++            unsafe {
++                let _ = CloseHandle(self.0);
++            }
++        }
++    }
++}
++
++struct GateSlot {
++    res: ID3D12Resource,
++    ptr: *mut f32,
++}
++
++#[derive(Clone, Copy)]
++struct SlotPtr(*mut f32);
++// SAFETY: Each ring slot `gate_val % GATE_SLOTS` is exclusively written before its gate fence signals.
++unsafe impl Send for SlotPtr {}
++
++struct LateJob {
++    slot: SlotPtr,
++    pre_val: u64,
++    gate_val: u64,
++    submit_ns: u64,
++    rendered: View,
++    radius: f64,
++    scales: [f64; 2],
++    base_consumed: ConsumedInput,
++    base_turn: [f64; 2],
++    use_mouse: bool,
++    limit: f64,
++}
++
++struct WatcherShared {
++    queue: VecDeque<LateJob>,
++    stop: bool,
++}
++
++/// Ticket returned by [`record_warp`] and armed right before command list submission
++/// via [`arm_gpu_gate`].
++pub(crate) struct GateTicket {
++    pre_warp: ID3D12Fence,
++    pre_val: u64,
++    gate: ID3D12Fence,
++    gate_val: u64,
++    job: LateJob,
++    shared: Arc<(Mutex<WatcherShared>, Condvar)>,
++}
++
++// SAFETY: D3D12 fences are thread-safe COM interfaces.
++unsafe impl Send for GateTicket {}
++
++struct GpuLateGate {
++    slots: Vec<GateSlot>,
++    pre_warp: ID3D12Fence,
++    gate: ID3D12Fence,
++    next_val: u64,
++    shared: Arc<(Mutex<WatcherShared>, Condvar)>,
++    thread: Option<std::thread::JoinHandle<()>>,
++}
++
++// SAFETY: Accessed strictly under `ENGINE` mutex; fences are thread-safe.
++unsafe impl Send for GpuLateGate {}
++
++impl GpuLateGate {
++    fn new(device: &ID3D12Device) -> Option<Self> {
++        let heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_UPLOAD,
++            ..Default::default()
++        };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: 256,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: DXGI_FORMAT_UNKNOWN,
++            SampleDesc: DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let mut slots = Vec::with_capacity(GATE_SLOTS);
++        let zero_read = D3D12_RANGE { Begin: 0, End: 0 };
++        for _ in 0..GATE_SLOTS {
++            let mut res: Option<ID3D12Resource> = None;
++            // SAFETY: standard upload constant buffer allocation + persistent map.
++            unsafe {
++                device.CreateCommittedResource(
++                    &heap,
++                    D3D12_HEAP_FLAG_NONE,
++                    &desc,
++                    D3D12_RESOURCE_STATE_GENERIC_READ,
++                    None,
++                    &mut res,
++                )
++            }
++            .ok()?;
++            let res = res?;
++            let mut ptr: *mut c_void = std::ptr::null_mut();
++            // SAFETY: write-only upload buffer mapping (`Begin == End`).
++            unsafe { res.Map(0, Some(&zero_read), Some(&mut ptr)) }.ok()?;
++            if ptr.is_null() {
++                return None;
++            }
++            slots.push(GateSlot {
++                res,
++                ptr: ptr.cast::<f32>(),
++            });
++        }
++        // SAFETY: plain D3D12 fence creation.
++        let pre_warp: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
++        let gate: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
++        // SAFETY: manual-reset Win32 event for fence wait.
++        let raw_ev = unsafe { CreateEventW(None, true, false, None) }.ok()?;
++        let ev = WinEvent(raw_ev);
++
++        let shared = Arc::new((
++            Mutex::new(WatcherShared {
++                queue: VecDeque::with_capacity(8),
++                stop: false,
++            }),
++            Condvar::new(),
++        ));
++        let shared_bg = Arc::clone(&shared);
++        let pre_bg = pre_warp.clone();
++        let gate_bg = gate.clone();
++        let thread = std::thread::Builder::new()
++            .name("reflex2-late-gate".to_owned())
++            .spawn(move || {
++                // Keep event initialized even across thread move.
++                let _ = &ev;
++                // SAFETY: boosts watcher thread priority to catch mouse/stick right when pre_warp signals.
++                unsafe {
++                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++                }
++                loop {
++                    let job = {
++                        let (lock, cvar) = &*shared_bg;
++                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
++                        while st.queue.is_empty() && !st.stop {
++                            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
++                        }
++                        if st.stop && st.queue.is_empty() {
++                            break;
++                        }
++                        st.queue.pop_front()
++                    };
++                    let Some(job) = job else {
++                        continue;
++                    };
++                    // Wait on GPU `pre_warp` fence (150ms watchdog prevents GPU hang on shutdown/reset).
++                    // SAFETY: valid fence and manual-reset Win32 event.
++                    let completed = unsafe { pre_bg.GetCompletedValue() };
++                    if completed < job.pre_val {
++                        unsafe {
++                            let _ = ResetEvent(ev.0);
++                            if pre_bg.SetEventOnCompletion(job.pre_val, ev.0).is_ok() {
++                                let w = WaitForSingleObject(ev.0, 150);
++                                if w != WAIT_OBJECT_0 {
++                                    tracing::debug!("frame warp (Reflex 2): GPU gate watchdog fired");
++                                }
++                            }
++                        }
++                    }
++
++                    // Re-sample latest raw mouse/stick input lock-free right before warp executes.
++                    let now = now_ns();
++                    let b = job.base_consumed;
++                    let units = if job.use_mouse {
++                        let mx = LIVE_MOUSE_X.load(Ordering::Acquire);
++                        let my = LIVE_MOUSE_Y.load(Ordering::Acquire);
++                        [(mx - b.mouse_x) as f64, (my - b.mouse_y) as f64]
++                    } else {
++                        let sx_tot = LIVE_STICK_X.load(Ordering::Acquire);
++                        let sy_tot = LIVE_STICK_Y.load(Ordering::Acquire);
++                        let mut pad = [
++                            (sx_tot - b.stick_x) as f64 / STICK_SCALE,
++                            (sy_tot - b.stick_y) as f64 / STICK_SCALE,
++                        ];
++                        let last_stick_ns = STICK_LAST_TS_NS.load(Ordering::Acquire);
++                        let elapsed = now.saturating_sub(last_stick_ns);
++                        if last_stick_ns != 0 && elapsed < 100_000_000 {
++                            let rx = f32::from_bits(STICK_RX_BITS.load(Ordering::Relaxed));
++                            let ry = f32::from_bits(STICK_RY_BITS.load(Ordering::Relaxed));
++                            let (sx, sy) = stick_curve(rx, ry);
++                            let seconds = elapsed.min(80_000_000) as f64 * 1e-9;
++                            pad[0] += sx * seconds;
++                            pad[1] += sy * seconds;
++                        }
++                        pad
++                    };
++                    let raw = [
++                        job.base_turn[0] + job.scales[0] * units[0],
++                        job.base_turn[1] + job.scales[1] * units[1],
++                    ];
++                    let turn = radial_clamp(raw, job.limit);
++                    let target = orbit_view(&job.rendered, turn[0], turn[1], job.radius);
++                    let mats = build_matrix_buffer(&target, &job.rendered);
++                    // SAFETY: slot write-combined upload buffer lives until gate fence completes.
++                    unsafe {
++                        std::ptr::copy_nonoverlapping(mats.as_ptr(), job.slot.0, 32);
++                    }
++                    std::sync::atomic::fence(Ordering::SeqCst);
++
++                    let deg = turn[0].hypot(turn[1]).to_degrees();
++                    LAST_WARP_DEG_X100.store((deg * 100.0).round() as u32, Ordering::Relaxed);
++                    let shaved_us = (now.saturating_sub(job.submit_ns) / 1000) as u32;
++                    LAST_LATE_SHAVED_US.store(shaved_us, Ordering::Relaxed);
++                    GATED_FRAMES.fetch_add(1, Ordering::Relaxed);
++
++                    // SAFETY: unblocks the graphics queue Wait right before `Latewarp` Evaluate runs.
++                    unsafe {
++                        let _ = gate_bg.Signal(job.gate_val);
++                    }
++                }
++            })
++            .ok()?;
++
++        tracing::info!("frame warp: NVIDIA Reflex 2 GPU Fence-Gate initialized (8-slot Upload MatrixBuffer + TIME_CRITICAL watcher)");
++        Some(Self {
++            slots,
++            pre_warp,
++            gate,
++            next_val: 0,
++            shared,
++            thread: Some(thread),
++        })
++    }
++
++    fn drain_pending(&mut self) {
++        let (lock, _) = &*self.shared;
++        let drained: Vec<LateJob> = {
++            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
++            st.queue.drain(..).collect()
++        };
++        for job in drained {
++            // SAFETY: prevent GPU queue Wait from hanging across resize.
++            unsafe {
++                let _ = self.gate.Signal(job.gate_val);
++            }
++        }
++        if self.next_val > 0 {
++            // SAFETY: ensure even an in-flight fence wait can unblock on resize.
++            unsafe {
++                if self.gate.GetCompletedValue() < self.next_val {
++                    let _ = self.gate.Signal(self.next_val);
++                }
++            }
++        }
++    }
++}
++
++impl Drop for GpuLateGate {
++    fn drop(&mut self) {
++        self.drain_pending();
++        {
++            let (lock, cvar) = &*self.shared;
++            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
++            st.stop = true;
++            cvar.notify_all();
++        }
++        if let Some(th) = self.thread.take() {
++            let _ = th.join();
++        }
++    }
++}
++
++/// Inserts GPU fence `Signal(pre_warp) -> Wait(gate)` right before the command list runs,
++/// and wakes the `TIME_CRITICAL` watcher thread to re-aim `Latewarp.MatrixBuffer`.
++pub(crate) fn arm_gpu_gate(host: &Host, ticket: GateTicket) {
++    if let Err(error) = host.signal_and_wait_graphics(
++        &ticket.pre_warp,
++        ticket.pre_val,
++        &ticket.gate,
++        ticket.gate_val,
++    ) {
++        tracing::warn!(%error, "frame warp (Reflex 2): could not arm GPU Fence-Gate");
++        // SAFETY: do not leave fence un-signaled if partial state queued.
++        unsafe {
++            let _ = ticket.gate.Signal(ticket.gate_val);
++        }
++        return;
++    }
++    let (lock, cvar) = &*ticket.shared;
++    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
++    st.queue.push_back(ticket.job);
++    cvar.notify_one();
++}
++
+ /// Keep even a rejected warp's recorded resources until this list completes.
+ #[derive(Default)]
+ pub(crate) struct WarpWork {
+     pub(crate) output: Option<ID3D12Resource>,
++    pub(crate) ticket: Option<GateTicket>,
+     margin: Option<margin::Hold>,
+ }
+ 
+@@ -1397,6 +2000,8 @@ struct FrameWarpEngine {
+     margin: margin::Margin,
+     ngx: Option<NgxLatewarpState>,
+     ngx_tried: bool,
++    gate: Option<GpuLateGate>,
++    gate_tried: bool,
+     output: Option<ID3D12Resource>,
+     out_size: [u32; 2],
+     out_fmt: DXGI_FORMAT,
+@@ -1414,6 +2019,8 @@ impl FrameWarpEngine {
+             margin: margin::Margin::default(),
+             ngx: None,
+             ngx_tried: false,
++            gate: None,
++            gate_tried: false,
+             output: None,
+             out_size: [0, 0],
+             out_fmt: DXGI_FORMAT_UNKNOWN,
+@@ -1423,6 +2030,13 @@ impl FrameWarpEngine {
+         }
+     }
+ 
++    fn ensure_gate(&mut self, device: &ID3D12Device) {
++        if !self.gate_tried {
++            self.gate_tried = true;
++            self.gate = GpuLateGate::new(device);
++        }
++    }
++
+     fn ensure_output(&mut self, device: &ID3D12Device, size: [u32; 2], fmt: DXGI_FORMAT) -> bool {
+         if self.output.is_some() && self.out_size == size && self.out_fmt == fmt {
+             return true;
+@@ -1472,6 +2086,9 @@ impl FrameWarpEngine {
+ 
+     fn before_resize(&mut self) {
+         self.margin.before_resize();
++        if let Some(ref mut gate) = self.gate {
++            gate.drain_pending();
++        }
+         if let Some(ref mut ngx) = self.ngx {
+             ngx.release_feature();
+         }
+@@ -1480,12 +2097,18 @@ impl FrameWarpEngine {
+     }
+ }
+ 
+-static ENGINE: OnceLock<Mutex<FrameWarpEngine>> = OnceLock::new();
++fn engine() -> &'static Mutex<FrameWarpEngine> {
++    static ENG: OnceLock<Mutex<FrameWarpEngine>> = OnceLock::new();
++    ENG.get_or_init(|| Mutex::new(FrameWarpEngine::new()))
++}
+ 
+ /// Releases resolution-dependent Frame Warp textures before swapchain resize.
+ pub(crate) fn before_resize() {
+-    // A previously active engine can still own the old size after a toggle.
+-    if let Some(engine) = ENGINE.get() && let Ok(mut eng) = engine.lock() {
++    post_fg::before_resize();
++    if !active() {
++        return;
++    }
++    if let Ok(mut eng) = engine().lock() {
+         eng.before_resize();
+     }
+ }
+@@ -1521,7 +2144,7 @@ fn transition(
+ /// (original layouts restored on exit) into a UAV output
+ /// texture left in `COPY_SOURCE` for the caller to copy to the swapchain back
+ /// buffer before HUD/UI compositing. Only a returned target view authorizes
+-/// using work.output. Retain work through the submission fence on all paths.
++/// using `work.output`. Retain `work` through the submission fence on all paths.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn record_warp(
+     host: &Host,
+@@ -1536,7 +2159,8 @@ pub(crate) fn record_warp(
+     if mode() == Mode::Off {
+         return None;
+     }
+-    if path != WarpPath::Direct && !WITH_FG.load(Ordering::Relaxed) {
++    let fg_active = path != WarpPath::Direct;
++    if fg_active && !WITH_FG.load(Ordering::Relaxed) {
+         SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
+         return None;
+     }
+@@ -1550,26 +2174,29 @@ pub(crate) fn record_warp(
+         let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+         let reset = inputs.reset || look_locked() || c.generation != GENERATION.load(Ordering::Acquire)
+             || c.first != FIRST_PERSON.load(Ordering::Relaxed) || c.vehicle != VEHICLE.load(Ordering::Relaxed);
+-        tracker.predict(&inputs.view, c, now, delay_ns, reset)
++        tracker.predict_for(&inputs.view, c, now, delay_ns, reset, fg_active)
+     };
+     TRUSTED_NOW.store(pred.trusted, Ordering::Relaxed);
+     let [dyaw, dpitch] = pred.turn;
+     let turn_deg = dyaw.hypot(dpitch).to_degrees();
+     let age_ms = pred.age_ms;
++    let radius = path.radius(pred.radius);
+     LAST_AGE_MS_X10.store((age_ms * 10.0).round() as u32, Ordering::Relaxed);
+     LAST_WARP_DEG_X100.store((turn_deg * 100.0).round() as u32, Ordering::Relaxed);
+     if TRACE.load(Ordering::Relaxed) {
+         tracing::info!(frame_ns = c.frame_ns, mouse_ns = c.mouse_ts, pad_ns = c.stick_ts,
+             first = c.first, vehicle = c.vehicle, observed = ?pred.observed, raw = ?pred.raw,
+-            applied = ?pred.turn, next_frame_residual = ?pred.error, radius = path.radius(pred.radius),
++            applied = ?pred.turn, next_frame_residual = ?pred.error, radius,
+             newer = pred.newer, age_ms, "frame warp: camera trace (radians)");
+     }
+ 
+-    if turn_deg < 0.02 {
++    let pad = edge_pad();
++    let gate_wanted = USE_GPU_GATE.load(Ordering::Relaxed) && pad == 0 && pred.trusted && pred.lately_active;
++    if turn_deg < 0.02 && !gate_wanted {
+         return None;
+     }
+ 
+-    let mut eng = ENGINE.get_or_init(|| Mutex::new(FrameWarpEngine::new())).lock().unwrap_or_else(|e| e.into_inner());
++    let mut eng = engine().lock().unwrap_or_else(|e| e.into_inner());
+     if !eng.ngx_tried {
+         eng.ngx_tried = true;
+         eng.ngx = NgxLatewarpState::new();
+@@ -1580,10 +2207,38 @@ pub(crate) fn record_warp(
+     if !eng.ensure_output(&host.device, out_size, color_fmt) {
+         return None;
+     }
++    eng.ensure_gate(&host.device);
+     let output = eng.output.as_ref()?.clone();
+ 
+-    let target_view = orbit_view(&inputs.view, dyaw, dpitch, path.radius(pred.radius));
++    let target_view = orbit_view(&inputs.view, dyaw, dpitch, radius);
+     work.output = Some(output.clone());
++    let init_mats = build_matrix_buffer(&target_view, &inputs.view);
++
++    // Reserve an upload ring slot for `Latewarp.MatrixBuffer` and prepare a `GateTicket`
++    // when the ring has capacity and GPU Fence-Gate is enabled.
++    let (slot_res, slot_ptr, gate_val, can_gate) = if pad == 0
++        && let Some(ref mut gate) = eng.gate
++    {
++        let next = gate.next_val + 1;
++        // SAFETY: plain fence query.
++        let completed = unsafe { gate.gate.GetCompletedValue() };
++        let free = next <= GATE_SLOTS as u64 || completed + (GATE_SLOTS as u64) > next;
++        let idx = (next as usize) % GATE_SLOTS;
++        if free {
++            gate.next_val = next;
++            let s = &gate.slots[idx];
++            // SAFETY: slot not in flight; populate initial submit-time matrices.
++            unsafe {
++                std::ptr::copy_nonoverlapping(init_mats.as_ptr(), s.ptr, 32);
++            }
++            std::sync::atomic::fence(Ordering::SeqCst);
++            (Some(s.res.clone()), Some(s.ptr), next, gate_wanted)
++        } else {
++            (None, None, 0, false)
++        }
++    } else {
++        (None, None, 0, false)
++    };
+ 
+     eng.frame_counter = eng.frame_counter.wrapping_add(1);
+     if eng.timer.is_none() {
+@@ -1612,7 +2267,6 @@ pub(crate) fn record_warp(
+         }
+     }
+ 
+-    let pad = edge_pad();
+     let padded = if pad == 0 {
+         None
+     } else {
+@@ -1621,20 +2275,24 @@ pub(crate) fn record_warp(
+     let ok = if let Some((ok, hold)) = padded {
+         work.margin = Some(hold);
+         ok
+-    } else if let Some(ngx) = eng.ngx.as_mut() {
+-        ngx.evaluate(
+-            list,
+-            hudless_tex,
+-            &inputs.depth,
+-            &output,
+-            out_size,
+-            inputs.depth_size,
+-            inputs.depth_inverted,
+-            &target_view,
+-            &inputs.view,
+-        )
+     } else {
+-        false
++        eng.ngx.as_mut().is_some_and(|ngx| {
++            ngx.evaluate_ex(
++                list,
++                hudless_tex,
++                &inputs.depth,
++                &output,
++                None,
++                None,
++                false,
++                slot_res.as_ref(),
++                out_size,
++                inputs.depth_size,
++                inputs.depth_inverted,
++                &target_view,
++                &inputs.view,
++            )
++        })
+     };
+ 
+     // SAFETY: restore the output to its resting copy state on either result.
+@@ -1655,6 +2313,33 @@ pub(crate) fn record_warp(
+         return None;
+     }
+ 
++    work.ticket = if can_gate
++        && let (Some(gate), Some(ptr)) = (eng.gate.as_ref(), slot_ptr)
++    {
++        Some(GateTicket {
++            pre_warp: gate.pre_warp.clone(),
++            pre_val: gate_val,
++            gate: gate.gate.clone(),
++            gate_val,
++            job: LateJob {
++                slot: SlotPtr(ptr),
++                pre_val: gate_val,
++                gate_val,
++                submit_ns: now,
++                rendered: inputs.view,
++                radius,
++                scales: pred.scales,
++                base_consumed: pred.base_consumed,
++                base_turn: pred.base_turn,
++                use_mouse: pred.use_mouse,
++                limit: pred.limit,
++            },
++            shared: Arc::clone(&gate.shared),
++        })
++    } else {
++        None
++    };
++
+     ACTIVE_BACKEND.store(1, Ordering::Relaxed);
+     let warped = WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+     let should_log = eng
+@@ -1665,8 +2350,10 @@ pub(crate) fn record_warp(
+         tracing::info!(
+             gpu_us = LAST_GPU_US.load(Ordering::Relaxed),
+             age_ms = format_args!("{age_ms:.1}"),
+-            warp_deg = format_args!("{turn_deg:.2}"),
++            gate_ms = format_args!("{:.1}", LAST_LATE_SHAVED_US.load(Ordering::Relaxed) as f32 / 1000.0),
++            warp_deg = format_args!("{:.2}", LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0),
+             warped,
++            gated = GATED_FRAMES.load(Ordering::Relaxed),
+             first_person = FIRST_PERSON.load(Ordering::Relaxed),
+             "frame warp (Reflex 2): telemetry"
+         );
+@@ -1675,30 +2362,1424 @@ pub(crate) fn record_warp(
+     Some(target_view)
+ }
+ 
+-#[cfg(test)]
+-mod camera_tests;
++// ============================================================================
++// 5. Post-MFG Per-Displayed-Frame Warp (Streamline Real Swapchain Hook)
++// ============================================================================
+ 
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
++const FACTORY2_CREATE_FOR_HWND_SLOT: usize = 15;
++const SWAPCHAIN_PRESENT_SLOT: usize = 8;
++const SWAPCHAIN1_PRESENT1_SLOT: usize = 22;
++
++const _: () = {
++    assert!(
++        std::mem::offset_of!(IDXGIFactory2_Vtbl, CreateSwapChainForHwnd)
++            == FACTORY2_CREATE_FOR_HWND_SLOT * std::mem::size_of::<usize>()
++    );
++    assert!(
++        std::mem::offset_of!(IDXGISwapChain_Vtbl, Present)
++            == SWAPCHAIN_PRESENT_SLOT * std::mem::size_of::<usize>()
++    );
++    assert!(
++        std::mem::offset_of!(IDXGISwapChain1_Vtbl, Present1)
++            == SWAPCHAIN1_PRESENT1_SLOT * std::mem::size_of::<usize>()
++    );
++};
++
++static POST_FG_HOOKED: AtomicBool = AtomicBool::new(false);
++static POST_FG_ACTIVE: AtomicBool = AtomicBool::new(false);
++static POST_FG_PAUSED: AtomicBool = AtomicBool::new(false);
++static POST_FG_HAS_UI: AtomicBool = AtomicBool::new(false);
++static POST_FG_DYNAMIC_FG_SIZE: AtomicU32 = AtomicU32::new(0);
++
++static HOST_QUEUE_RAW: AtomicUsize = AtomicUsize::new(0);
++static ORIG_CREATE_FOR_HWND: AtomicUsize = AtomicUsize::new(0);
++static REAL_SWAPCHAIN_RAW: AtomicUsize = AtomicUsize::new(0);
++static ORIG_PRESENT: AtomicUsize = AtomicUsize::new(0);
++static ORIG_PRESENT1: AtomicUsize = AtomicUsize::new(0);
++
++type CreateSwapChainForHwndFn = unsafe extern "system" fn(
++    *mut c_void,
++    *mut c_void,
++    HWND,
++    *const DXGI_SWAP_CHAIN_DESC1,
++    *const DXGI_SWAP_CHAIN_FULLSCREEN_DESC,
++    *mut c_void,
++    *mut *mut c_void,
++) -> HRESULT;
++type SwapChainPresentFn = unsafe extern "system" fn(*mut c_void, u32, DXGI_PRESENT) -> HRESULT;
++type SwapChainPresent1Fn =
++    unsafe extern "system" fn(*mut c_void, u32, DXGI_PRESENT, *const DXGI_PRESENT_PARAMETERS) -> HRESULT;
++
++/// Returns true when Post-MFG is enabled, supported (`with_fg_active()`), and hooked
++/// onto Streamline's underlying DXGI swapchain.
++#[inline]
++pub(crate) fn post_fg_active_path() -> bool {
++    with_fg_active() && USE_POST_FG.load(Ordering::Relaxed) && POST_FG_HOOKED.load(Ordering::Acquire)
++}
+ 
+-    #[test]
+-    fn experimental_paths_preserve_default_and_reject_failed_fields() {
+-        assert_eq!(WarpPath::for_generation(false, false), Some(WarpPath::FrameGeneration));
+-        assert_eq!(WarpPath::for_generation(true, false), Some(WarpPath::RotationField));
+-        assert_eq!(WarpPath::for_generation(true, true), None);
+-        assert_eq!(WarpPath::Direct.radius(2.0), 2.0);
+-        assert_eq!(WarpPath::FrameGeneration.radius(2.0), 2.0);
+-        assert_eq!(WarpPath::RotationField.radius(2.0), 0.0);
+-        for value in [None, Some(""), Some("-96"), Some("NaN"), Some("1")] {
+-            assert_eq!(margin_pixels(value), 0);
+-        }
+-        assert_eq!(margin_pixels(Some(" 96 ")), 96);
+-        assert_eq!(margin_pixels(Some("99")), 96);
+-        assert_eq!(margin_pixels(Some("1024")), 256);
+-    }
++/// Returns true while Post-MFG is actively receiving FG batches and warping presents.
++#[inline]
++pub(crate) fn post_fg_active() -> bool {
++    post_fg_active_path() && POST_FG_ACTIVE.load(Ordering::Acquire)
++}
+ 
+-    pub(super) fn test_view(pos: [f64; 3], yaw_right: f64, pitch_up: f64) -> View {
++/// Returns true when `Host::present` should render HUD planes into the Post-MFG UI texture.
++#[inline]
++pub(crate) fn post_fg_wants_ui() -> bool {
++    post_fg_active_path()
++}
++
++/// Updates Post-MFG with the most recent Streamline `presented_each` count when >= 2.
++#[inline]
++pub(crate) fn set_post_fg_presented_each(presented: u32) {
++    if presented >= 2 {
++        POST_FG_DYNAMIC_FG_SIZE.store(presented, Ordering::Relaxed);
++    }
++}
++
++/// Clears Post-MFG active state when DLSS-G is off or paused so non-FG presents pass through.
++pub(crate) fn clear_post_fg_active() {
++    POST_FG_ACTIVE.store(false, Ordering::Release);
++    POST_FG_HAS_UI.store(false, Ordering::Release);
++    POST_FG_DYNAMIC_FG_SIZE.store(0, Ordering::Relaxed);
++    if let Ok(mut st) = post_fg_state().lock() {
++        st.queue.clear();
++        st.current = None;
++        st.place = 0;
++    }
++}
++
++/// RAII guard restoring `IDXGIFactory2::CreateSwapChainForHwnd` after swapchain creation.
++pub(crate) struct FactoryCaptureGuard {
++    factory_raw: *mut c_void,
++    orig_fn: usize,
++}
++
++impl Drop for FactoryCaptureGuard {
++    fn drop(&mut self) {
++        if !self.factory_raw.is_null() && self.orig_fn != 0 {
++            let _ = patch_vtable_slot(self.factory_raw, FACTORY2_CREATE_FOR_HWND_SLOT, self.orig_fn);
++        }
++    }
++}
++
++/// Temporarily hooks `CreateSwapChainForHwnd` on the real `IDXGIFactory2` so when
++/// Streamline creates the underlying DXGI swapchain we capture it and `Present`/`Present1`.
++pub(crate) fn begin_factory_capture(
++    factory: &IDXGIFactory2,
++    host_device: &ID3D12Device,
++    host_queue: &ID3D12CommandQueue,
++) -> Option<FactoryCaptureGuard> {
++    HOST_QUEUE_RAW.store(host_queue.as_raw() as usize, Ordering::Release);
++    if let Ok(mut st) = post_fg_state().lock() {
++        st.device = Some(host_device.clone());
++        st.host_queue = Some(host_queue.clone());
++    }
++    let factory_raw = factory.as_raw();
++    let orig_fn = patch_vtable_slot(
++        factory_raw,
++        FACTORY2_CREATE_FOR_HWND_SLOT,
++        detour_create_swap_chain_for_hwnd as *const () as usize,
++    )?;
++    ORIG_CREATE_FOR_HWND.store(orig_fn, Ordering::Release);
++    Some(FactoryCaptureGuard {
++        factory_raw,
++        orig_fn,
++    })
++}
++
++/// Runs prediction once per base DLSS-G frame and publishes an interpolated batch
++/// for Post-MFG to warp across every presented frame.
++pub(crate) fn publish_post_fg_frame(
++    before_view: &View,
++    cur_view: &View,
++    inputs: &WarpFrameInputs,
++    fg_size: u32,
++) {
++    if !post_fg_active_path() {
++        return;
++    }
++    let now = now_ns();
++    let delay_ns =
++        (f32::from_bits(INPUT_DELAY_MS_BITS.load(Ordering::Relaxed)) as f64 * 1_000_000.0) as u64;
++    let c = inputs.consumed;
++    let pred = {
++        let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
++        let reset = inputs.reset
++            || look_locked()
++            || c.generation != GENERATION.load(Ordering::Acquire)
++            || c.first != FIRST_PERSON.load(Ordering::Relaxed)
++            || c.vehicle != VEHICLE.load(Ordering::Relaxed);
++        tracker.predict_for(cur_view, c, now, delay_ns, reset, true)
++    };
++    TRUSTED_NOW.store(pred.trusted, Ordering::Relaxed);
++
++    let batch = PostFgBatch {
++        before_view: *before_view,
++        cur_view: *cur_view,
++        depth: inputs.depth.clone(),
++        depth_size: inputs.depth_size,
++        depth_inverted: inputs.depth_inverted,
++        cur_consumed: pred.base_consumed,
++        base_turn: pred.base_turn,
++        scales: pred.scales,
++        use_mouse: pred.use_mouse,
++        radius: pred.radius,
++        first: c.first,
++        vehicle: c.vehicle,
++        trusted: pred.trusted,
++        lately_active: pred.lately_active,
++        fg_size: POST_FG_DYNAMIC_FG_SIZE
++            .load(Ordering::Relaxed)
++            .max(fg_size)
++            .clamp(1, 8),
++        published_ns: now,
++    };
++
++    if let Ok(mut st) = post_fg_state().lock() {
++        while st.queue.len() >= 2 {
++            st.queue.pop_front();
++        }
++        st.queue.push_back(batch);
++    }
++    POST_FG_PAUSED.store(false, Ordering::Release);
++    POST_FG_ACTIVE.store(true, Ordering::Release);
++}
++
++/// Renders HUD planes into an offscreen RGBA8 texture with transparent alpha so
++/// Post-MFG Latewarp preserves the HUD unwarped over generated and real frames.
++pub(crate) fn record_post_fg_ui(
++    host: &Host,
++    list: &ID3D12GraphicsCommandList,
++    planes: &[(&ID3D12Resource, DXGI_FORMAT)],
++    size: [u32; 2],
++) -> Option<ID3D12Resource> {
++    if !post_fg_active_path() || planes.is_empty() || size[0] == 0 || size[1] == 0 {
++        POST_FG_HAS_UI.store(false, Ordering::Release);
++        return None;
++    }
++    let mut st = post_fg_state().lock().ok()?;
++    if !st.ensure_ui_layer(&host.device, size) {
++        POST_FG_HAS_UI.store(false, Ordering::Release);
++        return None;
++    }
++    let ui = st.ui_layer.as_ref()?.clone();
++    drop(st);
++
++    // SAFETY: valid open host graphics command list; `ui` rests in NON_PIXEL_SHADER_RESOURCE.
++    unsafe {
++        list.ResourceBarrier(&[transition(
++            &ui,
++            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++            D3D12_RESOURCE_STATE_RENDER_TARGET,
++        )]);
++        let rtv = host.rtv(0, Some(&ui), None);
++        list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
++        for &(tex, fmt) in planes {
++            crate::planes::record(host, list, &ui, size, DXGI_FORMAT_R8G8B8A8_UNORM, tex, fmt, true);
++        }
++        list.ResourceBarrier(&[transition(
++            &ui,
++            D3D12_RESOURCE_STATE_RENDER_TARGET,
++            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++        )]);
++    }
++    POST_FG_HAS_UI.store(true, Ordering::Release);
++    Some(ui)
++}
++
++fn patch_vtable_slot(obj: *mut c_void, slot: usize, new_fn: usize) -> Option<usize> {
++    if obj.is_null() || new_fn == 0 {
++        return None;
++    }
++    // SAFETY: caller supplies a live COM interface pointer whose vtable has > `slot` entries.
++    unsafe {
++        let vtable = *(obj as *const *mut usize);
++        if vtable.is_null() {
++            return None;
++        }
++        let entry = vtable.add(slot);
++        let prev = *entry;
++        if prev == new_fn {
++            return Some(prev);
++        }
++        let mut old_prot: PAGE_PROTECTION_FLAGS = 0;
++        if VirtualProtect(
++            entry.cast(),
++            std::mem::size_of::<usize>(),
++            PAGE_EXECUTE_READWRITE,
++            &mut old_prot,
++        ) == 0
++        {
++            return None;
++        }
++        *entry = new_fn;
++        let mut unused: PAGE_PROTECTION_FLAGS = 0;
++        let _ = VirtualProtect(entry.cast(), std::mem::size_of::<usize>(), old_prot, &mut unused);
++        Some(prev)
++    }
++}
++
++unsafe extern "system" fn detour_create_swap_chain_for_hwnd(
++    this: *mut c_void,
++    p_device: *mut c_void,
++    hwnd: HWND,
++    desc: *const DXGI_SWAP_CHAIN_DESC1,
++    fs_desc: *const DXGI_SWAP_CHAIN_FULLSCREEN_DESC,
++    restrict_out: *mut c_void,
++    out_sc: *mut *mut c_void,
++) -> HRESULT {
++    let orig_addr = ORIG_CREATE_FOR_HWND.load(Ordering::Acquire);
++    let orig: CreateSwapChainForHwndFn = unsafe { std::mem::transmute(orig_addr) };
++    let hr = unsafe { orig(this, p_device, hwnd, desc, fs_desc, restrict_out, out_sc) };
++    if hr.is_err() || out_sc.is_null() {
++        return hr;
++    }
++    let sc_ptr = unsafe { *out_sc };
++    if sc_ptr.is_null() {
++        return hr;
++    }
++    // SAFETY: `sc_ptr` and `p_device` are live COM pointers returned/passed on this call.
++    let sc_borrowed = unsafe { std::mem::ManuallyDrop::new(IDXGISwapChain::from_raw(sc_ptr)) };
++    let sc3 = sc_borrowed.cast::<IDXGISwapChain3>().ok();
++    let sl_queue = if p_device.is_null() {
++        None
++    } else {
++        let dev_borrowed =
++            unsafe { std::mem::ManuallyDrop::new(windows::core::IUnknown::from_raw(p_device)) };
++        dev_borrowed.cast::<ID3D12CommandQueue>().ok()
++    };
++
++    if let Some(prev_p) = patch_vtable_slot(
++        sc_ptr,
++        SWAPCHAIN_PRESENT_SLOT,
++        detour_present as *const () as usize,
++    ) && prev_p != detour_present as *const () as usize
++    {
++        ORIG_PRESENT.store(prev_p, Ordering::Release);
++    }
++    if let Some(prev_p1) = patch_vtable_slot(
++        sc_ptr,
++        SWAPCHAIN1_PRESENT1_SLOT,
++        detour_present1 as *const () as usize,
++    ) && prev_p1 != detour_present1 as *const () as usize
++    {
++        ORIG_PRESENT1.store(prev_p1, Ordering::Release);
++    }
++
++    let same_queue = sl_queue
++        .as_ref()
++        .is_some_and(|q| q.as_raw() as usize == HOST_QUEUE_RAW.load(Ordering::Acquire));
++    if let Ok(mut st) = post_fg_state().lock() {
++        if let Some(q) = sl_queue {
++            st.sl_queue = Some(q);
++        }
++        st.swap_chain = sc3;
++        st.queue.clear();
++        st.current = None;
++        st.place = 0;
++    }
++    REAL_SWAPCHAIN_RAW.store(sc_ptr as usize, Ordering::Release);
++    POST_FG_PAUSED.store(false, Ordering::Release);
++    POST_FG_HOOKED.store(true, Ordering::Release);
++    tracing::info!(
++        same_queue,
++        "frame warp (Reflex 2 Post-MFG): hooked real DXGI swapchain Present/Present1"
++    );
++    hr
++}
++
++thread_local! {
++    static IN_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++struct PresentReentryGuard(bool);
++impl Drop for PresentReentryGuard {
++    fn drop(&mut self) {
++        if self.0 {
++            IN_PRESENT.with(|f| f.set(false));
++        }
++    }
++}
++
++unsafe extern "system" fn detour_present(
++    this: *mut c_void,
++    sync_interval: u32,
++    flags: DXGI_PRESENT,
++) -> HRESULT {
++    let entered = IN_PRESENT.with(|f| if f.get() { false } else { f.set(true); true });
++    let _guard = PresentReentryGuard(entered);
++    if entered {
++        post_fg::on_present(this, flags);
++    }
++    let orig: SwapChainPresentFn = unsafe { std::mem::transmute(ORIG_PRESENT.load(Ordering::Acquire)) };
++    unsafe { orig(this, sync_interval, flags) }
++}
++
++unsafe extern "system" fn detour_present1(
++    this: *mut c_void,
++    sync_interval: u32,
++    flags: DXGI_PRESENT,
++    params: *const DXGI_PRESENT_PARAMETERS,
++) -> HRESULT {
++    let entered = IN_PRESENT.with(|f| if f.get() { false } else { f.set(true); true });
++    let _guard = PresentReentryGuard(entered);
++    if entered {
++        post_fg::on_present(this, flags);
++    }
++    let orig: SwapChainPresent1Fn =
++        unsafe { std::mem::transmute(ORIG_PRESENT1.load(Ordering::Acquire)) };
++    unsafe { orig(this, sync_interval, flags, params) }
++}
++
++const POST_CMD_SLOTS: usize = 6;
++
++struct PostFgBatch {
++    before_view: View,
++    cur_view: View,
++    depth: ID3D12Resource,
++    depth_size: [u32; 2],
++    depth_inverted: bool,
++    cur_consumed: ConsumedInput,
++    base_turn: [f64; 2],
++    scales: [f64; 2],
++    use_mouse: bool,
++    radius: f64,
++    first: bool,
++    vehicle: bool,
++    trusted: bool,
++    lately_active: bool,
++    fg_size: u32,
++    published_ns: u64,
++}
++
++const POST_FG_GATHER_HLSL: &str = r#"
++cbuffer MatrixBuf : register(b0) {
++    row_major float4x4 clip_target_to_rendered;
++    row_major float4x4 clip_rendered_to_target;
++};
++cbuffer Params : register(b1) {
++    uint width;
++    uint height;
++    uint has_ui;
++    uint _pad;
++};
++Texture2D<float4> src_tex : register(t0);
++Texture2D<float4> ui_tex  : register(t1);
++RWTexture2D<float4> dst_tex : register(u0);
++SamplerState lin_clamp : register(s0);
++
++[numthreads(8, 8, 1)]
++void main(uint3 id : SV_DispatchThreadID) {
++    if (id.x >= width || id.y >= height) return;
++    float2 dim = float2(width, height);
++    float2 inv_dim = 1.0 / dim;
++    float2 uv = (float2(id.xy) + 0.5) * inv_dim;
++    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
++    float4 center_r = mul(float4(0.0, 0.0, 0.5, 1.0), clip_target_to_rendered);
++    float2 shift_ndc = float2(0.0, 0.0);
++    if (abs(center_r.w) > 1e-5) {
++        shift_ndc = clamp(center_r.xy / center_r.w, -0.16, 0.16);
++    }
++    float2 ndc_r = ndc + shift_ndc;
++    float2 uv_r = float2(ndc_r.x * 0.5 + 0.5, 0.5 - ndc_r.y * 0.5);
++    float2 half_px = 0.5 * inv_dim;
++    float2 max_uv = 1.0 - half_px;
++    float2 oob = max(max(-uv_r, uv_r - 1.0), 0.0);
++    float oob_dist = max(oob.x, oob.y);
++    float4 color;
++    if (oob_dist <= 0.0) {
++        color = src_tex.SampleLevel(lin_clamp, clamp(uv_r, half_px, max_uv), 0.0);
++    } else {
++        float2 m = min(abs(uv_r), 2.0 - abs(uv_r));
++        m = clamp(m, half_px, max_uv);
++        float2 oob_dir = float2(oob.x > 0.0 ? 1.0 : 0.0, oob.y > 0.0 ? 1.0 : 0.0);
++        float2 step_uv = oob_dir * inv_dim;
++        float4 c0 = src_tex.SampleLevel(lin_clamp, m, 0.0);
++        float4 c1 = src_tex.SampleLevel(lin_clamp, clamp(m - 2.0 * step_uv, half_px, max_uv), 0.0);
++        float4 c2 = src_tex.SampleLevel(lin_clamp, clamp(m + 2.0 * step_uv, half_px, max_uv), 0.0);
++        float4 c3 = src_tex.SampleLevel(lin_clamp, clamp(m - 5.0 * step_uv, half_px, max_uv), 0.0);
++        float4 c4 = src_tex.SampleLevel(lin_clamp, clamp(m + 5.0 * step_uv, half_px, max_uv), 0.0);
++        color = c0 * 0.28 + (c1 + c2) * 0.22 + (c3 + c4) * 0.14;
++        float edge_fade = saturate(1.0 - oob_dist * 24.0);
++        color.rgb *= (0.84 + 0.16 * edge_fade);
++    }
++    if (has_ui != 0) {
++        float4 ui_px = ui_tex.Load(int3(id.xy, 0));
++        float4 orig_px = src_tex.Load(int3(id.xy, 0));
++        color.rgb = lerp(color.rgb, orig_px.rgb, saturate(ui_px.a));
++        color.a = orig_px.a;
++    }
++    dst_tex[id.xy] = color;
++}
++"#;
++
++struct PostFgGatherPass {
++    root: ID3D12RootSignature,
++    pso: ID3D12PipelineState,
++    heap: ID3D12DescriptorHeap,
++    cpu_base: usize,
++    gpu_base: u64,
++    step: u32,
++}
++
++impl PostFgGatherPass {
++    fn new(device: &ID3D12Device) -> Option<Self> {
++        use windows::core::s;
++        let shader = match crate::host::compile(POST_FG_GATHER_HLSL, s!("main"), s!("cs_5_1")) {
++            Ok(b) => b,
++            Err(error) => {
++                tracing::warn!(%error, "frame warp (Reflex 2 Post-MFG): failed to compile gather compute shader");
++                return None;
++            }
++        };
++        let ranges = [
++            D3D12_DESCRIPTOR_RANGE {
++                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
++                NumDescriptors: 2,
++                BaseShaderRegister: 0,
++                RegisterSpace: 0,
++                OffsetInDescriptorsFromTableStart: 0,
++            },
++            D3D12_DESCRIPTOR_RANGE {
++                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
++                NumDescriptors: 1,
++                BaseShaderRegister: 0,
++                RegisterSpace: 0,
++                OffsetInDescriptorsFromTableStart: 2,
++            },
++        ];
++        let params = [
++            D3D12_ROOT_PARAMETER {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
++                Anonymous: D3D12_ROOT_PARAMETER_0 {
++                    Descriptor: D3D12_ROOT_DESCRIPTOR {
++                        ShaderRegister: 0,
++                        RegisterSpace: 0,
++                    },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++            D3D12_ROOT_PARAMETER {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                Anonymous: D3D12_ROOT_PARAMETER_0 {
++                    Constants: D3D12_ROOT_CONSTANTS {
++                        ShaderRegister: 1,
++                        RegisterSpace: 0,
++                        Num32BitValues: 4,
++                    },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++            D3D12_ROOT_PARAMETER {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++                Anonymous: D3D12_ROOT_PARAMETER_0 {
++                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
++                        NumDescriptorRanges: ranges.len() as u32,
++                        pDescriptorRanges: ranges.as_ptr(),
++                    },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++        ];
++        let sampler = D3D12_STATIC_SAMPLER_DESC {
++            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
++            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
++            MaxLOD: f32::MAX,
++            ShaderRegister: 0,
++            RegisterSpace: 0,
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            ..Default::default()
++        };
++        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
++            NumParameters: params.len() as u32,
++            pParameters: params.as_ptr(),
++            NumStaticSamplers: 1,
++            pStaticSamplers: &sampler,
++            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
++        };
++        // SAFETY: valid D3D12 root signature, PSO, and shader-visible CBV/SRV/UAV descriptor heap creation.
++        unsafe {
++            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
++            D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).ok()?;
++            let blob = blob?;
++            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
++            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).ok()?;
++            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                CS: D3D12_SHADER_BYTECODE {
++                    pShaderBytecode: shader.as_ptr().cast(),
++                    BytecodeLength: shader.len(),
++                },
++                NodeMask: 0,
++                ..Default::default()
++            };
++            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&pso_desc).ok()?;
++            let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++            let heap: ID3D12DescriptorHeap = device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: kind,
++                    NumDescriptors: (POST_CMD_SLOTS * 3) as u32,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                    NodeMask: 0,
++                })
++                .ok()?;
++            let cpu_base = heap.GetCPUDescriptorHandleForHeapStart().ptr;
++            let gpu_base = heap.GetGPUDescriptorHandleForHeapStart().ptr;
++            let step = device.GetDescriptorHandleIncrementSize(kind);
++            tracing::info!("frame warp (Reflex 2 Post-MFG): initialized depth-independent gather compute pass");
++            Some(Self {
++                root,
++                pso,
++                heap,
++                cpu_base,
++                gpu_base,
++                step,
++            })
++        }
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn dispatch(
++        &self,
++        device: &ID3D12Device,
++        list: &ID3D12GraphicsCommandList,
++        slot_idx: usize,
++        src: &ID3D12Resource,
++        src_fmt: DXGI_FORMAT,
++        ui: Option<&ID3D12Resource>,
++        output: &ID3D12Resource,
++        matrix_buf: &ID3D12Resource,
++        size: [u32; 2],
++    ) {
++        let base = (slot_idx % POST_CMD_SLOTS) * 3;
++        let cpu = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
++            ptr: self.cpu_base + (base + i) * self.step as usize,
++        };
++        let gpu_table = D3D12_GPU_DESCRIPTOR_HANDLE {
++            ptr: self.gpu_base + (base as u64) * u64::from(self.step),
++        };
++        let make_srv = |fmt: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
++            Format: fmt,
++            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                Texture2D: D3D12_TEX2D_SRV {
++                    MostDetailedMip: 0,
++                    MipLevels: 1,
++                    ..Default::default()
++                },
++            },
++        };
++        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
++            Format: src_fmt,
++            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
++            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++                Texture2D: D3D12_TEX2D_UAV {
++                    MipSlice: 0,
++                    PlaneSlice: 0,
++                },
++            },
++        };
++        let consts: [u32; 4] = [size[0], size[1], u32::from(ui.is_some()), 0];
++        // SAFETY: live device, resources in NON_PIXEL_SHADER_RESOURCE/UNORDERED_ACCESS, open list.
++        unsafe {
++            device.CreateShaderResourceView(src, Some(&make_srv(src_fmt)), cpu(0));
++            let ui_fmt = if ui.is_some() { DXGI_FORMAT_R8G8B8A8_UNORM } else { src_fmt };
++            device.CreateShaderResourceView(ui.unwrap_or(src), Some(&make_srv(ui_fmt)), cpu(1));
++            device.CreateUnorderedAccessView(output, None, Some(&uav_desc), cpu(2));
++
++            list.SetComputeRootSignature(&self.root);
++            list.SetPipelineState(&self.pso);
++            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
++            list.SetComputeRootConstantBufferView(0, matrix_buf.GetGPUVirtualAddress());
++            list.SetComputeRoot32BitConstants(1, 4, consts.as_ptr().cast(), 0);
++            list.SetComputeRootDescriptorTable(2, gpu_table);
++            list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
++        }
++    }
++}
++
++struct PostCmd {
++    allocator: ID3D12CommandAllocator,
++    list: ID3D12GraphicsCommandList,
++    sent: u64,
++    held: Vec<ID3D12Resource>,
++}
++
++struct PostFgState {
++    device: Option<ID3D12Device>,
++    host_queue: Option<ID3D12CommandQueue>,
++    sl_queue: Option<ID3D12CommandQueue>,
++    swap_chain: Option<IDXGISwapChain3>,
++    ngx: Option<NgxLatewarpState>,
++    ngx_tried: bool,
++    gather: Option<PostFgGatherPass>,
++    gather_tried: bool,
++    gate: Option<GpuLateGate>,
++    gate_tried: bool,
++    timer: Option<GpuTimer>,
++    copy_src: Option<ID3D12Resource>,
++    copy_size: [u32; 2],
++    copy_fmt: DXGI_FORMAT,
++    output: Option<ID3D12Resource>,
++    out_size: [u32; 2],
++    out_fmt: DXGI_FORMAT,
++    ui_layer: Option<ID3D12Resource>,
++    ui_size: [u32; 2],
++    cmds: Vec<PostCmd>,
++    fence: Option<ID3D12Fence>,
++    fence_val: u64,
++    wait_ev: Option<WinEvent>,
++    queue: VecDeque<PostFgBatch>,
++    current: Option<PostFgBatch>,
++    place: u32,
++    last_log: Option<Instant>,
++}
++
++// SAFETY: Accessed strictly under `POST_FG` mutex; D3D12 objects used here are safe across threads under serialization.
++unsafe impl Send for PostFgState {}
++
++fn post_fg_state() -> &'static Mutex<PostFgState> {
++    static STATE: OnceLock<Mutex<PostFgState>> = OnceLock::new();
++    STATE.get_or_init(|| {
++        Mutex::new(PostFgState {
++            device: None,
++            host_queue: None,
++            sl_queue: None,
++            swap_chain: None,
++            ngx: None,
++            ngx_tried: false,
++            gather: None,
++            gather_tried: false,
++            gate: None,
++            gate_tried: false,
++            timer: None,
++            copy_src: None,
++            copy_size: [0, 0],
++            copy_fmt: DXGI_FORMAT_UNKNOWN,
++            output: None,
++            out_size: [0, 0],
++            out_fmt: DXGI_FORMAT_UNKNOWN,
++            ui_layer: None,
++            ui_size: [0, 0],
++            cmds: Vec::with_capacity(POST_CMD_SLOTS),
++            fence: None,
++            fence_val: 0,
++            wait_ev: None,
++            queue: VecDeque::with_capacity(4),
++            current: None,
++            place: 0,
++            last_log: None,
++        })
++    })
++}
++
++impl PostFgState {
++    fn ensure_ui_layer(&mut self, device: &ID3D12Device, size: [u32; 2]) -> bool {
++        if self.ui_layer.is_some() && self.ui_size == size {
++            return true;
++        }
++        self.ui_layer = None;
++        let heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_DEFAULT,
++            ..Default::default()
++        };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: u64::from(size[0]),
++            Height: size[1],
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++            SampleDesc: DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++            ..Default::default()
++        };
++        let clear = D3D12_CLEAR_VALUE {
++            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++            Anonymous: D3D12_CLEAR_VALUE_0 {
++                Color: [0.0, 0.0, 0.0, 0.0],
++            },
++        };
++        let mut tex: Option<ID3D12Resource> = None;
++        // SAFETY: plain default-heap render target creation.
++        if unsafe {
++            device.CreateCommittedResource(
++                &heap,
++                D3D12_HEAP_FLAG_NONE,
++                &desc,
++                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                Some(&clear),
++                &mut tex,
++            )
++        }
++        .is_err()
++        {
++            return false;
++        }
++        self.ui_layer = tex;
++        self.ui_size = size;
++        true
++    }
++
++    fn ensure_surfaces(&mut self, device: &ID3D12Device, size: [u32; 2], fmt: DXGI_FORMAT) -> bool {
++        let heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_DEFAULT,
++            ..Default::default()
++        };
++        if self.copy_src.is_none() || self.copy_size != size || self.copy_fmt != fmt {
++            self.copy_src = None;
++            let copy_fmt = uav_compatible_format(fmt);
++            let desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                Width: u64::from(size[0]),
++                Height: size[1],
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: copy_fmt,
++                SampleDesc: DXGI_SAMPLE_DESC {
++                    Count: 1,
++                    Quality: 0,
++                },
++                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++                Flags: D3D12_RESOURCE_FLAG_NONE,
++                ..Default::default()
++            };
++            let mut copy: Option<ID3D12Resource> = None;
++            // SAFETY: plain default-heap texture matching swapchain format.
++            if unsafe {
++                device.CreateCommittedResource(
++                    &heap,
++                    D3D12_HEAP_FLAG_NONE,
++                    &desc,
++                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                    None,
++                    &mut copy,
++                )
++            }
++            .is_err()
++            {
++                return false;
++            }
++            self.copy_src = copy;
++            self.copy_size = size;
++            self.copy_fmt = fmt;
++        }
++        if self.output.is_none() || self.out_size != size || self.out_fmt != fmt {
++            self.output = None;
++            let uav_fmt = uav_compatible_format(fmt);
++            let desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                Width: u64::from(size[0]),
++                Height: size[1],
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: uav_fmt,
++                SampleDesc: DXGI_SAMPLE_DESC {
++                    Count: 1,
++                    Quality: 0,
++                },
++                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                ..Default::default()
++            };
++            let mut out: Option<ID3D12Resource> = None;
++            // SAFETY: plain default-heap UAV texture.
++            if unsafe {
++                device.CreateCommittedResource(
++                    &heap,
++                    D3D12_HEAP_FLAG_NONE,
++                    &desc,
++                    D3D12_RESOURCE_STATE_COPY_SOURCE,
++                    None,
++                    &mut out,
++                )
++            }
++            .is_err()
++            {
++                return false;
++            }
++            self.output = out;
++            self.out_size = size;
++            self.out_fmt = fmt;
++        }
++        true
++    }
++}
++
++mod post_fg {
++    use super::*;
++
++    pub(super) fn before_resize() {
++        POST_FG_PAUSED.store(true, Ordering::Release);
++        POST_FG_ACTIVE.store(false, Ordering::Release);
++        POST_FG_HAS_UI.store(false, Ordering::Release);
++        if let Ok(mut st) = post_fg_state().lock() {
++            if let Some(ref mut gate) = st.gate {
++                gate.drain_pending();
++            }
++            if let Some(ref fence) = st.fence
++                && st.fence_val > 0
++            {
++                // SAFETY: wait for any in-flight Post-MFG command list before releasing buffers.
++                unsafe {
++                    if fence.GetCompletedValue() < st.fence_val
++                        && let Some(ref ev) = st.wait_ev
++                    {
++                        let _ = ResetEvent(ev.0);
++                        if fence.SetEventOnCompletion(st.fence_val, ev.0).is_ok() {
++                            let _ = WaitForSingleObject(ev.0, 200);
++                        }
++                    }
++                }
++            }
++            if let Some(ref mut ngx) = st.ngx {
++                ngx.release_feature();
++            }
++            st.copy_src = None;
++            st.copy_size = [0, 0];
++            st.output = None;
++            st.out_size = [0, 0];
++            st.ui_layer = None;
++            st.ui_size = [0, 0];
++            for cmd in &mut st.cmds {
++                cmd.held.clear();
++            }
++            st.queue.clear();
++            st.current = None;
++            st.place = 0;
++        }
++    }
++
++    fn acquire_post_cmd(st: &mut PostFgState, device: &ID3D12Device) -> Option<(usize, ID3D12Fence)> {
++        if st.fence.is_none() {
++            // SAFETY: plain fence + event creation on live device.
++            let Ok(f) = (unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }) else {
++                return None;
++            };
++            st.fence = Some(f);
++            if let Ok(ev) = unsafe { CreateEventW(None, true, false, None) } {
++                st.wait_ev = Some(WinEvent(ev));
++            }
++        }
++        let fence = st.fence.clone()?;
++        // SAFETY: plain fence completion query.
++        let completed = unsafe { fence.GetCompletedValue() };
++        let cmd_idx = if let Some(i) = st.cmds.iter().position(|c| c.sent <= completed) {
++            i
++        } else if st.cmds.len() < POST_CMD_SLOTS {
++            // SAFETY: direct command allocator/list creation.
++            let made = unsafe {
++                (|| -> windows::core::Result<PostCmd> {
++                    let allocator: ID3D12CommandAllocator =
++                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
++                    let list: ID3D12GraphicsCommandList =
++                        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
++                    list.Close()?;
++                    Ok(PostCmd {
++                        allocator,
++                        list,
++                        sent: 0,
++                        held: Vec::new(),
++                    })
++                })()
++            };
++            let Ok(cmd) = made else { return None };
++            st.cmds.push(cmd);
++            st.cmds.len() - 1
++        } else {
++            let (oldest_i, wait_val) = st
++                .cmds
++                .iter()
++                .enumerate()
++                .min_by_key(|(_, c)| c.sent)
++                .map_or((0, completed), |(i, c)| (i, c.sent));
++            if wait_val > completed
++                && let Some(ref ev) = st.wait_ev
++            {
++                // SAFETY: wait cleanly for oldest command allocator to finish.
++                unsafe {
++                    let _ = ResetEvent(ev.0);
++                    if fence.SetEventOnCompletion(wait_val, ev.0).is_ok() {
++                        let _ = WaitForSingleObject(ev.0, 100);
++                    }
++                }
++            }
++            oldest_i
++        };
++        st.cmds[cmd_idx].held.clear();
++        Some((cmd_idx, fence))
++    }
++
++    fn record_overlay_only(
++        st: &mut PostFgState,
++        device: &ID3D12Device,
++        queue: &ID3D12CommandQueue,
++        back: &ID3D12Resource,
++        fmt: DXGI_FORMAT,
++        size: [u32; 2],
++    ) {
++        if !crate::overlay::shown() {
++            return;
++        }
++        let Some(host) = crate::host::host() else {
++            return;
++        };
++        let Some((cmd_idx, fence)) = acquire_post_cmd(st, device) else {
++            return;
++        };
++        let (allocator, list) = (
++            st.cmds[cmd_idx].allocator.clone(),
++            st.cmds[cmd_idx].list.clone(),
++        );
++        // SAFETY: `cmd` slot is idle; `back` starts and ends in PRESENT state.
++        let held = unsafe {
++            if allocator.Reset().is_err() || list.Reset(&allocator, None).is_err() {
++                return;
++            }
++            list.ResourceBarrier(&[transition(
++                back,
++                D3D12_RESOURCE_STATE_PRESENT,
++                D3D12_RESOURCE_STATE_COPY_DEST,
++            )]);
++            let held = crate::overlay::record(&host, &list, back, fmt, size[0], size[1]).unwrap_or_default();
++            list.ResourceBarrier(&[transition(
++                back,
++                D3D12_RESOURCE_STATE_COPY_DEST,
++                D3D12_RESOURCE_STATE_PRESENT,
++            )]);
++            if list.Close().is_err() {
++                return;
++            }
++            held
++        };
++        let next_fence_val = st.fence_val + 1;
++        let Some(cmd_list) = list.cast::<ID3D12CommandList>().ok() else {
++            return;
++        };
++        // SAFETY: closed list on owning queue, tracked by fence.
++        unsafe {
++            crate::residency::execute(queue, &[Some(cmd_list)]);
++            let _ = queue.Signal(&fence, next_fence_val);
++        }
++        st.fence_val = next_fence_val;
++        st.cmds[cmd_idx].sent = next_fence_val;
++        st.cmds[cmd_idx].held = held;
++    }
++
++    pub(super) fn on_present(swapchain_ptr: *mut c_void, flags: DXGI_PRESENT) {
++        if (flags.0 & DXGI_PRESENT_TEST.0) != 0
++            || !active()
++            || !with_fg_active()
++            || !USE_POST_FG.load(Ordering::Relaxed)
++            || !POST_FG_ACTIVE.load(Ordering::Acquire)
++            || POST_FG_PAUSED.load(Ordering::Acquire)
++        {
++            return;
++        }
++        if swapchain_ptr as usize != REAL_SWAPCHAIN_RAW.load(Ordering::Acquire) {
++            return;
++        }
++
++        let Ok(mut st) = post_fg_state().lock() else {
++            return;
++        };
++        if !POST_FG_ACTIVE.load(Ordering::Acquire) || POST_FG_PAUSED.load(Ordering::Acquire) {
++            return;
++        }
++        if st.queue.len() >= 2 {
++            while st.queue.len() > 1 {
++                st.queue.pop_front();
++            }
++            st.current = st.queue.pop_front();
++            st.place = 0;
++        } else if st.current.as_ref().is_none_or(|b| st.place >= b.fg_size)
++            && let Some(next) = st.queue.pop_front()
++        {
++            st.current = Some(next);
++            st.place = 0;
++        }
++
++        let Some(device) = st.device.clone() else {
++            return;
++        };
++        let Some(queue) = st.sl_queue.clone().or_else(|| st.host_queue.clone()) else {
++            return;
++        };
++        let Some(ref sc) = st.swap_chain else {
++            return;
++        };
++
++        // SAFETY: querying current DXGI swapchain backbuffer inside hooked Present.
++        let (back, desc) = unsafe {
++            let idx = sc.GetCurrentBackBufferIndex();
++            let Ok(back) = sc.GetBuffer::<ID3D12Resource>(idx) else {
++                return;
++            };
++            let desc = back.GetDesc();
++            (back, desc)
++        };
++        let size = [desc.Width as u32, desc.Height];
++        if size[0] == 0 || size[1] == 0 {
++            return;
++        }
++
++        let Some(fg_size) = st.current.as_ref().map(|b| b.fg_size.max(1)) else {
++            record_overlay_only(&mut st, &device, &queue, &back, desc.Format, size);
++            return;
++        };
++        let place_cur = st.place.min(fg_size - 1);
++        st.place = st.place.saturating_add(1);
++        let Some(ref batch) = st.current else {
++            record_overlay_only(&mut st, &device, &queue, &back, desc.Format, size);
++            return;
++        };
++        let now = now_ns();
++        if !batch.trusted || now.saturating_sub(batch.published_ns) > 500_000_000 {
++            record_overlay_only(&mut st, &device, &queue, &back, desc.Format, size);
++            return;
++        }
++
++        let frac = ((place_cur + 1) as f64 / f64::from(fg_size)).clamp(0.0, 1.0);
++        let drawn_view = interpolate_view(&batch.before_view, &batch.cur_view, frac);
++        let (to_cur_yaw, to_cur_pitch, _) = observed_camera_delta(&drawn_view, &batch.cur_view);
++        let b = batch.cur_consumed;
++        let units = if batch.use_mouse {
++            let mx = LIVE_MOUSE_X.load(Ordering::Acquire);
++            let my = LIVE_MOUSE_Y.load(Ordering::Acquire);
++            [(mx - b.mouse_x) as f64, (my - b.mouse_y) as f64]
++        } else {
++            let sx_tot = LIVE_STICK_X.load(Ordering::Acquire);
++            let sy_tot = LIVE_STICK_Y.load(Ordering::Acquire);
++            let mut pad = [
++                (sx_tot - b.stick_x) as f64 / STICK_SCALE,
++                (sy_tot - b.stick_y) as f64 / STICK_SCALE,
++            ];
++            let last_stick_ns = STICK_LAST_TS_NS.load(Ordering::Acquire);
++            let elapsed = now.saturating_sub(last_stick_ns);
++            if last_stick_ns != 0 && elapsed < 100_000_000 {
++                let rx = f32::from_bits(STICK_RX_BITS.load(Ordering::Relaxed));
++                let ry = f32::from_bits(STICK_RY_BITS.load(Ordering::Relaxed));
++                let (sx, sy) = stick_curve(rx, ry);
++                let seconds = elapsed.min(80_000_000) as f64 * 1e-9;
++                pad[0] += sx * seconds;
++                pad[1] += sy * seconds;
++            }
++            pad
++        };
++        let input_ts = if batch.use_mouse { b.mouse_ts } else { b.stick_ts };
++        let base_turn = [
++            to_cur_yaw + batch.base_turn[0],
++            to_cur_pitch + batch.base_turn[1],
++        ];
++        let mut raw = base_turn;
++        if input_ts > 0 && now.saturating_sub(input_ts) < 400_000_000 {
++            raw[0] += batch.scales[0] * units[0];
++            raw[1] += batch.scales[1] * units[1];
++        }
++        let base_deg = if GATHER_ONLY.load(Ordering::Relaxed) {
++            1.85_f32
++        } else {
++            f32::from_bits(POST_FG_MAX_DEG_BITS.load(Ordering::Relaxed))
++        };
++        let profile = if batch.first {
++            1.0
++        } else if batch.vehicle {
++            0.65
++        } else {
++            0.90
++        };
++        let zoom = (f64::from(drawn_view.fov) / 0.95).clamp(0.70, 1.0);
++        let limit = f64::from(base_deg).to_radians() * profile * zoom;
++        let turn = radial_clamp(raw, limit);
++        let turn_deg = turn[0].hypot(turn[1]).to_degrees();
++        let gate_wanted = USE_GPU_GATE.load(Ordering::Relaxed) && batch.lately_active;
++        if turn_deg < 0.02 && !gate_wanted {
++            record_overlay_only(&mut st, &device, &queue, &back, desc.Format, size);
++            return;
++        }
++        let age_ms = if input_ts == 0 {
++            0.0
++        } else {
++            (now.saturating_sub(input_ts) as f64 * 1e-6).min(400.0)
++        };
++        let batch_depth = batch.depth.clone();
++        let batch_depth_size = batch.depth_size;
++        let batch_depth_inv = batch.depth_inverted;
++        let batch_radius = batch.radius;
++        let batch_scales = batch.scales;
++        let batch_use_mouse = batch.use_mouse;
++
++        let want_ngx = POST_FG_USE_NGX.load(Ordering::Relaxed);
++        if !want_ngx && !st.gather_tried {
++            st.gather_tried = true;
++            st.gather = PostFgGatherPass::new(&device);
++        }
++        let using_gather = !want_ngx && st.gather.is_some();
++        if !using_gather && !st.ngx_tried {
++            st.ngx_tried = true;
++            st.ngx = NgxLatewarpState::new();
++        }
++        if (!using_gather && st.ngx.is_none()) || !st.ensure_surfaces(&device, size, desc.Format) {
++            record_overlay_only(&mut st, &device, &queue, &back, desc.Format, size);
++            return;
++        }
++        if !st.gate_tried {
++            st.gate_tried = true;
++            st.gate = GpuLateGate::new(&device);
++        }
++        if st.timer.is_none() {
++            st.timer = GpuTimer::new_on_queue(&device, &queue);
++        }
++
++        let Some((cmd_idx, fence)) = acquire_post_cmd(&mut st, &device) else {
++            return;
++        };
++
++        let copy_src = st.copy_src.as_ref().expect("ensured").clone();
++        let output = st.output.as_ref().expect("ensured").clone();
++        let ui_tex = (POST_FG_HAS_UI.load(Ordering::Acquire) && st.ui_size == size)
++            .then(|| st.ui_layer.clone())
++            .flatten();
++        // Pure rotation on gather path guarantees zero depth-misalignment ghosting across MFG frames.
++        let effective_radius = if using_gather { 0.0 } else { batch_radius };
++        let target_view = orbit_view(&drawn_view, turn[0], turn[1], effective_radius);
++        let init_mats = build_matrix_buffer(&target_view, &drawn_view);
++
++        let (slot_res, slot_ptr, gate_val, can_gate) = if let Some(ref mut gate) = st.gate {
++            let next = gate.next_val + 1;
++            // SAFETY: plain fence query.
++            let g_done = unsafe { gate.gate.GetCompletedValue() };
++            let free = next <= GATE_SLOTS as u64 || g_done + (GATE_SLOTS as u64) > next;
++            if free {
++                gate.next_val = next;
++                let s = &gate.slots[(next as usize) % GATE_SLOTS];
++                // SAFETY: upload slot not in flight; populate initial matrices before execution.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(init_mats.as_ptr(), s.ptr, 32);
++                }
++                std::sync::atomic::fence(Ordering::SeqCst);
++                (Some(s.res.clone()), Some(s.ptr), next, gate_wanted)
++            } else {
++                (None, None, 0, false)
++            }
++        } else {
++            (None, None, 0, false)
++        };
++        if using_gather && slot_res.is_none() {
++            record_overlay_only(&mut st, &device, &queue, &back, desc.Format, size);
++            return;
++        }
++
++        let next_fence_val = st.fence_val + 1;
++        let time_this = next_fence_val % 24 == 1 && st.timer.is_some();
++        if let Some(ref timer) = st.timer
++            && let Some(us) = timer.read_last_us()
++        {
++            LAST_GPU_US.store(us, Ordering::Relaxed);
++        }
++
++        let overlay_host = crate::overlay::shown().then(crate::host::host).flatten();
++        let src_uav_fmt = uav_compatible_format(desc.Format);
++        let (recorded_ok, held_overlay) = {
++            let (allocator, list) = (
++                st.cmds[cmd_idx].allocator.clone(),
++                st.cmds[cmd_idx].list.clone(),
++            );
++            // SAFETY: `cmd` has finished; `back` is in PRESENT state on entry.
++            unsafe {
++                if allocator.Reset().is_err() || list.Reset(&allocator, None).is_err() {
++                    return;
++                }
++                list.ResourceBarrier(&[
++                    transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
++                    transition(&copy_src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
++                ]);
++                list.CopyResource(&copy_src, &back);
++                list.ResourceBarrier(&[
++                    transition(&copy_src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++                    transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                    transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
++                ]);
++                if time_this && let Some(ref timer) = st.timer {
++                    timer.begin(&list);
++                }
++                let ok = if using_gather {
++                    if let (Some(gather), Some(matrix_res)) = (st.gather.as_ref(), slot_res.as_ref()) {
++                        gather.dispatch(
++                            &device,
++                            &list,
++                            cmd_idx,
++                            &copy_src,
++                            src_uav_fmt,
++                            ui_tex.as_ref(),
++                            &output,
++                            matrix_res,
++                            size,
++                        );
++                        true
++                    } else {
++                        false
++                    }
++                } else {
++                    st.ngx.as_mut().is_some_and(|ngx| {
++                        ngx.evaluate_ex(
++                            &list,
++                            &copy_src,
++                            &batch_depth,
++                            &output,
++                            ui_tex.as_ref().map(|_| &copy_src),
++                            ui_tex.as_ref(),
++                            true,
++                            slot_res.as_ref(),
++                            size,
++                            batch_depth_size,
++                            batch_depth_inv,
++                            &target_view,
++                            &drawn_view,
++                        )
++                    })
++                };
++                if time_this && let Some(ref mut timer) = st.timer {
++                    timer.end(&list);
++                }
++                list.ResourceBarrier(&[transition(
++                    &output,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_RESOURCE_STATE_COPY_SOURCE,
++                )]);
++                if ok {
++                    list.CopyResource(&back, &output);
++                }
++                let held_overlay = if let Some(ref host) = overlay_host {
++                    crate::overlay::record(host, &list, &back, desc.Format, size[0], size[1]).unwrap_or_default()
++                } else {
++                    Vec::new()
++                };
++                list.ResourceBarrier(&[transition(
++                    &back,
++                    D3D12_RESOURCE_STATE_COPY_DEST,
++                    D3D12_RESOURCE_STATE_PRESENT,
++                )]);
++                if list.Close().is_err() {
++                    return;
++                }
++                (ok, held_overlay)
++            }
++        };
++        if !recorded_ok {
++            SKIPPED_FRAMES.fetch_add(1, Ordering::Relaxed);
++            return;
++        }
++
++        if can_gate
++            && let (Some(gate), Some(ptr)) = (st.gate.as_ref(), slot_ptr)
++        {
++            // SAFETY: insert pre-warp fence signal + gate Wait directly ahead of our list on `queue`.
++            let queued = unsafe {
++                queue.Signal(&gate.pre_warp, gate_val).is_ok() && queue.Wait(&gate.gate, gate_val).is_ok()
++            };
++            if queued {
++                let (lock, cvar) = &*gate.shared;
++                let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
++                w.queue.push_back(LateJob {
++                    slot: SlotPtr(ptr),
++                    pre_val: gate_val,
++                    gate_val,
++                    submit_ns: now,
++                    rendered: drawn_view,
++                    radius: effective_radius,
++                    scales: batch_scales,
++                    base_consumed: b,
++                    base_turn,
++                    use_mouse: batch_use_mouse,
++                    limit,
++                });
++                cvar.notify_one();
++            } else {
++                // SAFETY: recover cleanly without leaving queue blocked.
++                unsafe {
++                    let _ = gate.gate.Signal(gate_val);
++                }
++            }
++        }
++
++        let cmd_list: Option<ID3D12CommandList> = st.cmds[cmd_idx].list.cast().ok();
++        let Some(cmd_list) = cmd_list else { return };
++        // SAFETY: closed D3D12 graphics command list on owning queue, followed by fence signal.
++        unsafe {
++            crate::residency::execute(&queue, &[Some(cmd_list)]);
++            let _ = queue.Signal(&fence, next_fence_val);
++        }
++        st.fence_val = next_fence_val;
++        st.cmds[cmd_idx].sent = next_fence_val;
++        st.cmds[cmd_idx].held = held_overlay;
++
++        LAST_AGE_MS_X10.store((age_ms * 10.0).round() as u32, Ordering::Relaxed);
++        LAST_WARP_DEG_X100.store((turn_deg * 100.0).round() as u32, Ordering::Relaxed);
++        ACTIVE_BACKEND.store(1, Ordering::Relaxed);
++        let post_warped = POST_FG_WARPED_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
++        WARPED_FRAMES.fetch_add(1, Ordering::Relaxed);
++
++        if st
++            .last_log
++            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
++        {
++            st.last_log = Some(Instant::now());
++            tracing::info!(
++                backend = if using_gather { "gather" } else { "ngx" },
++                gpu_us = LAST_GPU_US.load(Ordering::Relaxed),
++                age_ms = format_args!("{age_ms:.1}"),
++                gate_ms = format_args!(
++                    "{:.1}",
++                    LAST_LATE_SHAVED_US.load(Ordering::Relaxed) as f32 / 1000.0
++                ),
++                warp_deg = format_args!(
++                    "{:.2}",
++                    LAST_WARP_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0
++                ),
++                post_fg_warped = post_warped,
++                gated = GATED_FRAMES.load(Ordering::Relaxed),
++                fg_size,
++                has_ui = ui_tex.is_some(),
++                "frame warp (Reflex 2 Post-MFG): telemetry"
++            );
++        }
++    }
++}
++
++#[cfg(test)]
++mod camera_tests;
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn experimental_paths_preserve_default_and_reject_failed_fields() {
++        assert_eq!(WarpPath::for_generation(false, false), Some(WarpPath::FrameGeneration));
++        assert_eq!(WarpPath::for_generation(true, false), Some(WarpPath::RotationField));
++        assert_eq!(WarpPath::for_generation(true, true), None);
++        assert_eq!(WarpPath::Direct.radius(2.0), 2.0);
++        assert_eq!(WarpPath::FrameGeneration.radius(2.0), 2.0);
++        assert_eq!(WarpPath::RotationField.radius(2.0), 0.0);
++        for value in [None, Some(""), Some("-96"), Some("NaN"), Some("1")] {
++            assert_eq!(margin_pixels(value), 0);
++        }
++        assert_eq!(margin_pixels(Some(" 96 ")), 96);
++        assert_eq!(margin_pixels(Some("99")), 96);
++        assert_eq!(margin_pixels(Some("1024")), 256);
++    }
++
++    pub(super) fn test_view(pos: [f64; 3], yaw_right: f64, pitch_up: f64) -> View {
+         let base = View {
+             to_world: [
+                 [1.0, 0.0, 0.0, 0.0],
+@@ -1855,24 +3936,216 @@ mod tests {
+         let v = test_view([0.0; 3], 0.0, 0.0);
+         let c = ConsumedInput { first: true, frame_ns: 10_000_000, mouse_ts: 9_000_000,
+             scale: [0.001, -0.001], ..Default::default() };
+-        tracker.predict(&v, c, c.frame_ns, 0, false);
++        tracker.predict_for(&v, c, c.frame_ns, 0, false, false);
+         let c2 = ConsumedInput { frame_ns: 30_000_000, mouse_ts: 29_000_000, mouse_x: 10, ..c };
+         let c3 = ConsumedInput { frame_ns: 50_000_000, mouse_ts: 49_000_000, mouse_x: 20, ..c };
+         tracker.latest = Some((build_target_view(&v, 0.02, 0.0), c3));
+         tracker.push_mouse(48_000_000, 20, 0);
+-        let pred = tracker.predict(&build_target_view(&v, 0.01, 0.0), c2, 51_000_000, 0, false);
++        let pred = tracker.predict_for(&build_target_view(&v, 0.01, 0.0), c2, 51_000_000, 0, false, false);
+         assert!(pred.newer && (pred.raw[0] - 0.01).abs() < 1e-8);
+         assert!(pred.turn[0] > 0.0 && pred.radius == 0.0);
+-        assert_eq!(tracker.predict(&v, c3, 52_000_000, 0, true).turn, [0.0; 2]);
++        assert_eq!(tracker.predict_for(&v, c3, 52_000_000, 0, true, false).turn, [0.0; 2]);
+     }
+ 
+     #[test]
+     fn confidence_and_zoom_recalibrate_without_an_on_off_threshold() {
+         let mut a = AxisCalibrator::new(6.0, 4000.0, 2e-5);
+         a.observe_mouse(10.0, 0.01, 0.001, 0.0);
+-        assert!(a.weighted_scale() > 0.0 && a.weighted_scale() < 0.001);
++        assert!((a.weighted_scale() - 0.001).abs() < 1e-12);
+         a.observe_mouse(10.0, -0.005, -0.0005, 0.001);
+-        assert!(a.weighted_scale() < 0.0 && a.weighted_scale() > -0.0005);
++        assert!((a.weighted_scale() + 0.0005).abs() < 1e-12);
++    }
++
++    #[test]
++    fn mouselook_seeded_scale_keeps_full_trust_under_3p_smoothing() {
++        let mut a = AxisCalibrator::new(6.0, 4000.0, 2e-5);
++        for step in 0..20 {
++            let lagged_angle = if step == 0 { 0.0 } else { 0.002 };
++            a.observe_mouse(10.0, lagged_angle, 0.001, 0.001);
++        }
++        assert!(a.is_trusted());
++        assert!((a.weighted_scale() - 0.001).abs() < 1e-12);
++    }
++
++    #[test]
++    fn low_fps_does_not_shrink_warp_budget() {
++        let mut tracker = PoseTracker::new(CameraTuning::parse(None, None));
++        let v0 = test_view([0.0; 3], 0.0, 0.0);
++        let c0 = ConsumedInput {
++            first: false,
++            frame_ns: 100_000_000,
++            mouse_ts: 99_000_000,
++            scale: [0.002, -0.002],
++            ..Default::default()
++        };
++        tracker.predict_for(&v0, c0, 100_000_000, 0, false, false);
++        let v1 = build_target_view(&v0, 0.02, 0.0);
++        let c1 = ConsumedInput {
++            frame_ns: 180_000_000,
++            mouse_ts: 179_000_000,
++            mouse_x: 10,
++            ..c0
++        };
++        tracker.push_mouse(185_000_000, 30, 0);
++        let pred = tracker.predict_for(&v1, c1, 185_000_000, 0, false, false);
++        assert!(pred.turn[0].to_degrees() > 2.0, "expected >2 deg warp even at 12.5fps dt");
++    }
++
++    #[test]
++    fn matrix_buffer_roundtrip_is_identity() {
++        let rendered = test_view([10.0, -4.0, 2.0], 0.4, -0.1);
++        let target = orbit_view(&rendered, 0.05, -0.02, 3.0);
++        let mats = build_matrix_buffer(&target, &rendered);
++        let mut prod = [0.0f32; 16];
++        for r in 0..4 {
++            for c in 0..4 {
++                for k in 0..4 {
++                    prod[r * 4 + c] += mats[r * 4 + k] * mats[16 + k * 4 + c];
++                }
++            }
++        }
++        for r in 0..4 {
++            for c in 0..4 {
++                let want = if r == c { 1.0 } else { 0.0 };
++                assert!((prod[r * 4 + c] - want).abs() < 1e-4, "mismatch at ({r},{c}): {}", prod[r * 4 + c]);
++            }
++        }
++    }
++
++    #[test]
++    fn stick_calibrator_converges_fast_and_survives_3p_acceleration() {
++        let mut cal = AxisCalibrator::new_stick(0.004, 1.0, 0.25);
++        assert!(!cal.is_trusted());
++        let samples = [(0.02, 0.036), (0.02, 0.042), (0.02, 0.044), (0.02, 0.048)];
++        for &(du, angle) in &samples {
++            cal.measure(du, angle);
++        }
++        assert!(cal.is_trusted(), "stick calibrator should trust within 4 samples");
++        // RAGE 3P easing tail (lagged camera output with transient large delta) must not drop trust.
++        cal.measure(0.02, 0.015);
++        cal.measure(0.0, 0.02);
++        assert!(cal.is_trusted(), "stick calibrator trust collapsed under 3P easing");
++    }
++
++    #[test]
++    fn mark_stick_consumed_tracks_live_delta_without_poll_overwrite() {
++        let mut tracker = PoseTracker::new(CameraTuning::parse(None, None));
++        tracker.integrate_stick(10_000_000, 0.5, 0.0);
++        tracker.integrate_stick(12_000_000, 0.8, 0.0);
++        (tracker.consumed.stick_x, tracker.consumed.stick_y) = tracker.live_stick;
++        tracker.consumed.stick_ts = 12_000_000;
++        let consumed_at_sim = tracker.consumed.stick_x;
++        // Subsequent high-rate controller polls advance `live_stick` without erasing `consumed`.
++        let (sx, _) = tracker.integrate_stick(20_000_000, 1.0, 0.0);
++        assert!(sx > consumed_at_sim);
++        assert_eq!(tracker.consumed.stick_x, consumed_at_sim);
++    }
++
++    #[test]
++    fn interpolate_view_endpoints_and_midpoint_are_orthonormal() {
++        let before = test_view([0.0, 0.0, 2.0], 0.0, 0.0);
++        let cur = build_target_view(&test_view([4.0, 2.0, 2.0], 0.0, 0.0), 0.20, -0.08);
++        let v0 = interpolate_view(&before, &cur, 0.0);
++        let v1 = interpolate_view(&before, &cur, 1.0);
++        let vmid = interpolate_view(&before, &cur, 0.5);
++        assert!((v0.to_world[3][0] - 0.0).abs() < 1e-9);
++        assert!((v1.to_world[3][0] - 4.0).abs() < 1e-9);
++        let (yaw_m, pitch_m, _) = observed_camera_delta(&before, &vmid);
++        assert!((yaw_m - 0.10).abs() < 1e-4 && (pitch_m + 0.04).abs() < 1e-4);
++        for i in 0..3 {
++            let a = axis(&vmid, i);
++            assert!((dot3(a, a) - 1.0).abs() < 1e-9);
++            assert!((dot3(axis(&vmid, 3), a) + vmid.from_world[3][i]).abs() < 1e-9);
++        }
++    }
++
++    #[test]
++    fn pure_rotation_matrix_buffer_is_depth_independent_and_right_turn_samples_right() {
++        let rendered = test_view([10.0, -4.0, 2.0], 0.0, 0.0);
++        let target = orbit_view(&rendered, 0.08, -0.03, 0.0);
++        let mats = build_matrix_buffer(&target, &rendered);
++        let xform = |x: f32, y: f32, z: f32| -> (f32, f32) {
++            let v = [x, y, z, 1.0_f32];
++            let mut out = [0.0_f32; 4];
++            for c in 0..4 {
++                for r in 0..4 {
++                    out[c] += v[r] * mats[r * 4 + c];
++                }
++            }
++            (out[0] / out[3], out[1] / out[3])
++        };
++        let (x_near, y_near) = xform(0.2, -0.1, 0.05);
++        let (x_far, y_far) = xform(0.2, -0.1, 0.95);
++        assert!((x_near - x_far).abs() < 1e-4, "depth dependence in x: {x_near} vs {x_far}");
++        assert!((y_near - y_far).abs() < 1e-4, "depth dependence in y: {y_near} vs {y_far}");
++        let (cx, cy) = xform(0.0, 0.0, 0.5);
++        assert!(cx > 0.0, "right turn should sample +x in rendered NDC, got cx={cx}");
++        assert!(cy < 0.0, "pitch down should sample -y in rendered NDC, got cy={cy}");
++    }
++
++    #[test]
++    fn post_fg_gather_hlsl_compiles_for_cs_5_1() {
++        let code = crate::host::compile(
++            POST_FG_GATHER_HLSL,
++            windows::core::s!("main"),
++            windows::core::s!("cs_5_1"),
++        )
++        .expect("POST_FG_GATHER_HLSL must compile under FXC cs_5_1");
++        assert!(!code.is_empty());
++    }
++
++    #[test]
++    fn ultrawide_center_shift_avoids_keystone_and_tracks_yaw_sign() {
++        let aspect = 5120.0_f64 / 1440.0;
++        let fov = 55.0_f64.to_radians();
++        let sy = 1.0 / (fov / 2.0).tan();
++        let sx = sy / aspect;
++        let near = 0.1_f64;
++        let far = 1000.0_f64;
++        let a = near / (far - near);
++        let b = near * far / (far - near);
++        let mut level = test_view([10.0, -4.0, 2.0], 0.0, 0.0);
++        level.to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
++        level.from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
++        level.fov = fov as f32;
++        level.aspect = aspect as f32;
++        let rendered = build_target_view(&level, 0.0, -15.0_f64.to_radians());
++
++        let eval_center_shift = |yaw_rad: f64| -> [f64; 2] {
++            let target = orbit_view(&rendered, yaw_rad, 0.0, 0.0);
++            let mats = build_matrix_buffer(&target, &rendered);
++            let v = [0.0_f64, 0.0, 0.5, 1.0];
++            let mut out = [0.0_f64; 4];
++            for c in 0..4 {
++                for r in 0..4 {
++                    out[c] += v[r] * f64::from(mats[r * 4 + c]);
++                }
++            }
++            [out[0] / out[3], out[1] / out[3]]
++        };
++
++        let shift_right = eval_center_shift(7.0_f64.to_radians());
++        let shift_left = eval_center_shift(-7.0_f64.to_radians());
++        assert!(shift_right[0] > 0.0, "right turn must yield positive shift_ndc.x, got {}", shift_right[0]);
++        assert!(shift_left[0] < 0.0, "left turn must yield negative shift_ndc.x, got {}", shift_left[0]);
++        assert!((shift_right[0] + shift_left[0]).abs() < 1e-4, "expected symmetric shift: {shift_right:?} vs {shift_left:?}");
++
++        let shift_uv_x = 0.5 * shift_right[0];
++        assert!(shift_uv_x > 0.02 && shift_uv_x < 0.045, "unexpected shift_uv_x={shift_uv_x}");
++
++        for shift in [shift_right, shift_left] {
++            let ndc_r = |x: f64, y: f64| [x + shift[0], y + shift[1]];
++            for x in [-1.0_f64, 1.0] {
++                let top = ndc_r(x, 1.0);
++                let bot = ndc_r(x, -1.0);
++                assert!(((top[1] - bot[1]) - 2.0).abs() < 1e-9, "vertical span distorted at x={x}");
++            }
++            for y in [-1.0_f64, 1.0] {
++                let left = ndc_r(-1.0, y);
++                let right = ndc_r(1.0, y);
++                assert!((left[1] - right[1]).abs() < 1e-9, "horizontal tilt/roll at y={y}");
++            }
++        }
+     }
+ 
+     #[test]
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index aa464a9..6198784 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -11101,6 +11101,24 @@ impl Host {
+         Ok(())
+     }
+ 
++    /// Inserts a pre-warp GPU fence signal and a late-matrix gate wait on the
++    /// graphics queue, serialized against concurrent host submissions.
++    pub(crate) fn signal_and_wait_graphics(
++        &self,
++        pre_fence: &ID3D12Fence,
++        pre_val: u64,
++        gate_fence: &ID3D12Fence,
++        gate_val: u64,
++    ) -> windows::core::Result<()> {
++        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
++        // SAFETY: graphics queue and caller-owned fences.
++        unsafe {
++            self.queues[crate::queues::GRAPHICS].Signal(pre_fence, pre_val)?;
++            self.queues[crate::queues::GRAPHICS].Wait(gate_fence, gate_val)?;
++        }
++        Ok(())
++    }
++
+     /// The adapter selected for this device, never the title's emulated adapter.
+     pub(crate) fn nr_adapter(&self) -> Option<DXGI_ADAPTER_DESC1> {
+         // SAFETY: a live DXGI adapter, queried once when NR is requested.
+@@ -16259,25 +16277,29 @@ impl Host {
+             // scene before `planes::record` and `overlay::record` composite the
+             // HUD/UI unwarped on top.
+             let sl_warped = crate::dlssfg::take_streamline_warped();
+-            let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
+-                crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
+-                    let mut work = crate::framewarp::WarpWork::default();
+-                    let target = crate::framewarp::record_warp(
+-                        self,
+-                        list,
+-                        shown,
+-                        size,
+-                        format,
+-                        &fw_in,
+-                        crate::framewarp::WarpPath::Direct,
+-                        &mut work,
+-                    );
+-                    let res = target.and_then(|_| work.output.clone());
+-                    copy.hold(Box::new((fw_in.depth, work)));
+-                    res
+-                })
++            let (direct_warped, direct_ticket) = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
++                match crate::dlssfg::take_for_framewarp() {
++                    Some(fw_in) => {
++                        let mut work = crate::framewarp::WarpWork::default();
++                        let target = crate::framewarp::record_warp(
++                            self,
++                            list,
++                            shown,
++                            size,
++                            format,
++                            &fw_in,
++                            crate::framewarp::WarpPath::Direct,
++                            &mut work,
++                        );
++                        let res = target.and_then(|_| work.output.clone());
++                        let ticket = target.and_then(|_| work.ticket.take());
++                        copy.hold(Box::new((fw_in.depth, work)));
++                        (res, ticket)
++                    }
++                    None => (None, None),
++                }
+             } else {
+-                None
++                (None, None)
+             };
+             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
+             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+@@ -16302,6 +16324,16 @@ impl Host {
+                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+                 }
+             }
++            if crate::framewarp::post_fg_wants_ui() {
++                let ui_planes: Vec<(&ID3D12Resource, DXGI_FORMAT)> = if drawn {
++                    over.iter().map(|plane| (&plane.0.texture, plane.1)).collect()
++                } else {
++                    Vec::new()
++                };
++                if let Some(ui) = crate::framewarp::record_post_fg_ui(self, list, &ui_planes, size) {
++                    copy.hold(Box::new(ui));
++                }
++            }
+             let capture = crate::capture::wanted(frame)
+                 .then(|| {
+                     if drawn && !crate::capture::scene_only() {
+@@ -16315,7 +16347,7 @@ impl Host {
+             // The layer's panel over the frame, if one shows (expects and leaves `back` in COPY_DEST).
+             // When the overlay is hidden, skip the redundant `state -> COPY_DEST` barrier and
+             // transition directly `state -> PRESENT` below.
+-            let overlay = if crate::overlay::shown() {
++            let overlay = if crate::overlay::shown() && !crate::framewarp::post_fg_active() {
+                 if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                 }
+@@ -16334,6 +16366,9 @@ impl Host {
+             }
+             crate::cardzones::layer_close(list);
+             copy.close();
++            if let Some(ticket) = direct_ticket {
++                crate::framewarp::arm_gpu_gate(self, ticket);
++            }
+             let flown = match slot {
+                 Some(i) => {
+                     let flown = self.execute_own(copy);
+@@ -16399,6 +16434,16 @@ impl Host {
+         // SAFETY: plain object creation for our window.
+         unsafe {
+             let mut factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
++            let _real_factory = factory.clone();
++            let _factory_capture = (!crate::xefg::on())
++                .then(|| {
++                    crate::framewarp::begin_factory_capture(
++                        &_real_factory,
++                        &self.device,
++                        &self.queues[crate::queues::GRAPHICS],
++                    )
++                })
++                .flatten();
+             // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
+             // otherwise Streamline's factory proxy, else our plain swap chain.
+             if !crate::xefg::on() {
+@@ -16464,6 +16509,8 @@ impl Host {
+                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                     .cast::<IDXGISwapChain3>()?
+             };
++            drop(_factory_capture);
++            drop(_real_factory);
+             crate::hdr::apply_swap_chain(&swap_chain, format);
+             // DXGI's own Alt+Enter puts the swap chain into its full-screen
+             // state, where a flip-model swap chain presents nothing until
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index cc3769c..f223dc4 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -1647,7 +1647,12 @@ impl Hub {
+             larp_tracy::thread_name("gameinput: poll");
+             super::placement::title_thread();
+             loop {
+-                std::thread::sleep(POLL);
++                let interval = if larp_gpu::framewarp::active() {
++                    Duration::from_millis(2)
++                } else {
++                    POLL
++                };
++                std::thread::sleep(interval);
+                 hub.poll(&mut auto, &mut reports);
+             }
+         });
+@@ -2439,6 +2444,7 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
+         Value::Pad(state) if !out.is_null() => {
+             // SAFETY: checked non-null.
+             unsafe { out.write(*state) };
++            larp_gpu::framewarp::mark_stick_consumed();
+             true
+         }
+         _ => false,
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 05c0238..68a5c43 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -1318,7 +1318,7 @@ mod tests {
+             input(0, false);
+         };
+         let row = SETTINGS.iter()
+-            .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
++            .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch())
+             .position(|s| s.target == Target::PanelScale)
+             .unwrap();
+         press(TOGGLE);
+@@ -1584,4 +1584,12 @@ mod tests {
+         }
+         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
+     }
++
++    #[test]
++    fn frame_warp_is_visible_on_f10_picture_page() {
++        let def = SETTINGS.iter().find(|s| s.target == Target::FrameWarp).unwrap();
++        assert_eq!(def.page, larp_game::settings::Page::Picture);
++        assert!(!def.at_launch());
++        assert!(def.label.len() < 32, "label too wide for F10 menu: {}", def.label);
++    }
+ }
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 1166796..7687a38 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -166,7 +166,7 @@ pub(super) struct Menu {
+ /// at the launch alone.
+ fn on_page(s: &State, page: usize) -> Vec<usize> {
+     (0..s.opts.len())
+-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
++        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
+         .collect()
+ }
+ 

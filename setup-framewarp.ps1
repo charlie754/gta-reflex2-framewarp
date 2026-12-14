@@ -1,4 +1,4 @@
-# setup-framewarp.ps1 — installs (or removes) NVIDIA Reflex 2 Frame Warp for the GTA
+﻿# setup-framewarp.ps1 — installs (or removes) NVIDIA Reflex 2 Frame Warp for the GTA
 # build running through the VODKA layer (AmericasLauncher).
 #
 #   powershell -ExecutionPolicy Bypass -File setup-framewarp.ps1            # install
@@ -14,6 +14,7 @@
 param(
     [string]$VodkaRoot   = "$env:LOCALAPPDATA\AmericasLauncher\sources\vodka",
     [string]$SettingsIni = "$env:LOCALAPPDATA\larp\data\7952987A\settings.ini",
+    [switch]$ApplyPatch,
     [switch]$Uninstall
 )
 
@@ -80,7 +81,30 @@ Write-Host 'user environment: LARP_FRAME_WARP_WITH_FG=1'
 # 3. settings
 Set-FrameWarpSetting 'on'
 
+# 4. optional VODKA v0.7.3 source patch (Reflex 2 v5 + F10 menu toggle)
+if ($ApplyPatch) {
+    $patch = Join-Path $PSScriptRoot 'patches\vodka-v0.7.3-reflex2-v5.patch'
+    if (-not (Test-Path $patch)) {
+        Write-Warning "Patch not found: $patch"
+    } elseif (-not (Test-Path $VodkaRoot)) {
+        Write-Warning "VODKA source folder not found: $VodkaRoot"
+    } else {
+        git -C $VodkaRoot apply --check --reverse $patch 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "source patch already applied in $VodkaRoot"
+        } else {
+            git -C $VodkaRoot apply --check $patch
+            if ($LASTEXITCODE -ne 0) {
+                throw "Patch did not apply cleanly to $VodkaRoot (check VODKA version)"
+            }
+            git -C $VodkaRoot apply $patch
+            Write-Host "applied patches\vodka-v0.7.3-reflex2-v5.patch to $VodkaRoot (rebuild with: cargo build --release --locked -p larp)"
+        }
+    }
+}
+
 Write-Host ''
+Write-Warning 'Screen will ghost while calibrating during the first few seconds of camera movement.'
 Write-Host 'Done. Restart AmericasLauncher (once, for the environment variable), then launch GTA.'
-Write-Host 'In game: move the camera for a few seconds to calibrate; F9 (expanded) and F10 show the'
+Write-Host 'In game: move the camera for a few seconds until calibration completes; F9 (expanded) and F10 show the'
 Write-Host 'Frame Warp status; AmericasLauncher\logs\game.log shows the telemetry lines.'

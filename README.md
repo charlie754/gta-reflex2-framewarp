@@ -14,20 +14,31 @@ Reference project: [chasmlol/reflex2-framewarp-reshade](https://github.com/chasm
    [Releases](https://github.com/charlie754/gta-reflex2-framewarp/releases) and extract it.
 2. Double-click **`install.bat`** — it hash-verifies the runtime, installs it into
    VODKA, sets `LARP_FRAME_WARP_WITH_FG=1` and turns `frame_warp = on`.
+   (To also apply the v0.7.3 Post-MFG + F10 toggle source patch to your local VODKA
+   checkout before rebuilding, run `setup-framewarp.ps1 -ApplyPatch`.)
 3. Restart AmericasLauncher once, launch GTA, move the camera a few seconds.
+
+> [!WARNING]
+> **Screen will ghost while calibrating.** During the first few seconds of panning after launch (while F10 shows `calibrating; screen will ghost briefly`), the camera sensitivity calibrator is still locking onto your mouse/stick scale and the image will ghost. Keep panning smoothly for a few seconds — ghosting clears once calibration locks.
 
 Full guide: [QUICKSTART.md](QUICKSTART.md). Undo with a double-click on
 `uninstall.bat`. No admin rights needed.
 
 ## What was found (and why no ReShade add-on was needed)
 
-The runner in use — `vodka.exe` v0.7.0, built from
+The runner in use — `vodka.exe` (v0.7.0–v0.7.3), built from
 [skuza-oss/vodka](https://github.com/skuza-oss/vodka) by AmericasLauncher into
-`%LOCALAPPDATA%\AmericasLauncher\sources\vodka` — **already contains a native Reflex 2
+`%LOCALAPPDATA%\AmericasLauncher\sources\vodka` — **contains a native Reflex 2
 Frame Warp implementation** (`crates/larp-gpu/src/framewarp.rs`, NGX feature 15 /
 `nvngx_latewarp.dll`). Its input calibrator is explicitly *"ported from
 chasmlol/reflex2-framewarp-reshade"* — the reference project is the direct inspiration
 for this code.
+
+On top of upstream VODKA v0.7.3 (`8ae22b0`), this repo also ships
+[`patches/vodka-v0.7.3-reflex2-v5.patch`](patches/vodka-v0.7.3-reflex2-v5.patch),
+which adds GPU Fence-Gate (`Latewarp.MatrixBuffer`), a Post-MFG DXGI swapchain
+`Present`/`Present1` hook with a depth-independent ultrawide gather pass (fixing MFG
+ghosting and 32:9 tilt), 500 Hz controller tracking, and restores the **F10** toggle.
 
 Why the native path is better than a ReShade add-on port for this game:
 
@@ -71,80 +82,75 @@ Reproduce/undo with `setup-framewarp.ps1` (`-Uninstall` removes everything).
 
 ## How it works (per frame)
 
-1. The game renders the 3D scene; DLSS is dispatched → the layer copies the frame's
-   depth + motion vectors and reads the game camera.
-2. Raw mouse counts / pad stick integrals are tracked beside the camera watermark.
-   An online calibrator (median window + trust gate, ported from the reference add-on)
-   learns radians-per-count for yaw/pitch.
-3. At present, the residual input newer than the rendered frame is converted to a camera
-   turn (radial angle budget, 1.9° default, orbit radius inferred for 3rd person) and
-   `nvngx_latewarp.dll` warps the HUDless picture to that camera (Kernel D gather path
-   while rotation < 2°).
-4. With MFG on and `WITH_FG=1`, the warped HUDless frame is what Streamline/DLSS-G
-   generates from, so generated frames stay warped too; the HUD is composited over the
-   top, unwarped.
+1. The game renders the 3D scene; DLSS is dispatched → the layer captures camera, depth,
+   and consumed mouse/pad watermarks.
+2. Raw mouse counts and 500 Hz controller right-stick integrals (`mark_stick_consumed()`)
+   are tracked separately from consumed game input. An online calibrator (median window
+   + trust gate, with fast 4-sample stick convergence) learns radians-per-unit.
+3. With `GpuLateGate`, an 8-slot `D3D12_HEAP_TYPE_UPLOAD` `Latewarp.MatrixBuffer` is
+   updated by a `TIME_CRITICAL` watcher thread right after `pre_warp` signals and before
+   the GPU executes the warp (`Signal(pre_warp) -> Wait(gate)`).
+4. With MFG on and `LARP_FRAME_WARP_WITH_FG=1`, the Post-MFG real DXGI swapchain
+   `Present`/`Present1` hook intercepts all generated frames right before scanout,
+   interpolating camera orientation per sub-frame and running `PostFgGatherPass` (a
+   depth-independent center-ray angular reprojection pass with mirrored 5-tap blurred
+   edge fill, eliminating depth-misalignment MFG ghosting and 32:9 projective tilt).
+   The F9/F10 overlay renders after the Post-MFG warp so HUD/overlay elements stay sharp.
 
 ## Checking it in game
 
+> [!WARNING]
+> **Screen will ghost while calibrating.** When you first pan the camera after loading (while F10 shows `NVIDIA Reflex 2 (calibrating; screen will ghost briefly)`), expect visible ghosting for a few seconds until the axis calibrator reaches trust. Move the camera smoothly for a few seconds and the ghosting will stop as soon as calibration finishes.
+
 - **F9 overlay** (expanded): live Frame Warp backend, GPU cost, latency shaved.
-- **F10 menu**: status line — `NVIDIA Reflex 2 (NGX) | <us> GPU | input age <ms> ms |
-  <deg> deg`, or `calibrating camera...` for the first seconds (move the camera for a
-  few seconds after load so the calibrator trusts an axis). With the local patch the
-  **Picture page** also carries the `Reflex 2 Frame Warp` off/on row itself —
-  [A/B toggling](#ab-toggling-from-the-f10-menu-added-2026-12-14).
+- **F10 menu**: status line — `NVIDIA Reflex 2 (Post-MFG) | <us> us GPU | age <ms> ms | gate +<ms> ms | <deg> deg`
+  (or `NVIDIA Reflex 2 (NGX) | ...` without FG), or `NVIDIA Reflex 2 (calibrating; screen will ghost briefly)`
+  for the first seconds while panning. With the local patch applied, the **Picture page**
+  also carries the `Reflex 2 Frame Warp` off/on row itself —
+  [A/B toggling](#ab-toggling-from-the-f10-menu).
 - **`%LOCALAPPDATA%\AmericasLauncher\logs\game.log`**:
-  `frame warp: NVIDIA Reflex 2 NGX backend initialized (feature 15, 4-matrix gather path)`,
-  `NGX feature 15 created`, then telemetry every 5 s (`gpu_us`, `age_ms`, `warp_deg`,
-  `warped` count).
+  `frame warp (Reflex 2 Post-MFG): hooked real DXGI swapchain Present/Present1`,
+  `frame warp (Reflex 2 Post-MFG): initialized depth-independent gather compute pass`,
+  and telemetry every 5 s (`backend`, `gpu_us`, `age_ms`, `gate_ms`, `warp_deg`, `post_fg_warped`, `gated`, `fg_size`).
 
 Notes:
 
 - Warp is strongest in **first person** (this build has an F7 toggle for it).
-  3rd person and driving warp too, with smaller angle budgets (0.68 / 0.36 of the max).
-- When MFG lifts a low base rate to a high display rate, Frame Warp is exactly for that
-  case — camera aim updates on every displayed frame regardless of base rate.
-- Warp+FG is experimental (also per the reference README). If outlines/ghosting appear
-  while turning: try `LARP_FRAME_WARP_MAX_DEG=1.2`, or test with frame generation off
-  (`frame_generation = off`) — the cleanest reference experience.
+  3rd person and driving warp too, with scaled angle budgets (`0.90` / `0.65`).
+- When MFG lifts a low base rate to a high display rate, Post-MFG Frame Warp re-aims
+  every displayed frame right before scanout while keeping depth-ghosting away.
 
-## A/B toggling from the F10 menu (added 2026-12-14)
+## A/B toggling from the F10 menu
 
-Stock VODKA v0.7.0 deliberately hides Frame Warp from the settings menu: commit
-`360e65a` ("keep Frame Warp INI-only") added an `ini_only()` filter that keeps
-`Target::FrameWarp` out of the F10 menu and of the generated `settings.ini` template —
-the key could only be set by hand-editing the file and restarting.
+Stock VODKA hides Frame Warp from the settings menu (`Setting::ini_only()` returns true
+for `Target::FrameWarp`), leaving `frame_warp` editable only in `settings.ini`.
 
-A local patch on the vodka source checkout
-(`%LOCALAPPDATA%\AmericasLauncher\sources\vodka`, commit `b6eb49e`, built on the
-detached v0.7.0 release) lifts that:
+[`patches/vodka-v0.7.3-reflex2-v5.patch`](patches/vodka-v0.7.3-reflex2-v5.patch) on top of
+VODKA v0.7.3 (`8ae22b0`) restores the **F10** toggle alongside all Reflex 2 v5 improvements:
 
-- `Setting::ini_only()` now returns `false` — Frame Warp is listed like any other option.
-- Its label shortens to `Reflex 2 Frame Warp` (the menu's label column is 32 characters)
-  and its help text to two rows, so it renders cleanly in the panel.
-
-Rebuilt with `cargo build --release --locked -p larp`; the stock binary is kept at
-`target\release\vodka-v0.7.0-stock.exe` (rollback = copy it back over `vodka.exe`).
-Verified 2026-12-14: `frame warp: mode changed mode="Reflex 2"`, `frame_warp=on`,
-stable 60 fps (raw log kept locally, not committed).
+- `crates/larp-hle/src/settings/menu.rs` (`on_page`) lists `Target::FrameWarp` on the `Picture` page.
+- `crates/larp-game/src/settings.rs` shortens its label to `Reflex 2 Frame Warp` so it fits cleanly in the panel.
+- Back up stock `target\release\vodka.exe` (e.g. `vodka-v0.7.3-stock.exe`), apply the patch, and rebuild with `cargo build --release --locked -p larp`.
 
 **In game:** `F10` → **Picture** page → **Reflex 2 Frame Warp** → toggle `off`/`on`.
-The change applies at once (the option is `When::Now`) and is written to `settings.ini`
-immediately — no restart. Toggle mid-run to A/B the effect: with it off, each displayed
-frame is the one that was rendered; with it on, the HUDless 3D picture is re-warped to
-your newest camera aim just before display (watch the F9 overlay's warp row and the
-latency-saved number change as you switch).
+The change applies at once (`When::Now`) and writes to `settings.ini` immediately — no restart.
 
-**Update caveat:** if AmericasLauncher ever rebuilds VODKA from upstream (auto-update or
-a manual `git pull`), this local commit may be superseded or conflict. The patch is two
-small edits to `crates\larp-game\src\settings.rs`; upstream may also expose the option
-themselves — check the menu first after any update.
+**Update caveat:** AmericasLauncher updates reset `%LOCALAPPDATA%\AmericasLauncher\sources\vodka`
+back to upstream and overwrite your custom `vodka.exe`. Re-apply `patches/vodka-v0.7.3-reflex2-v5.patch`
+(`setup-framewarp.ps1 -ApplyPatch`) and rebuild after any launcher update.
 
 ## Tuning (user environment variables, restart the game after changing)
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `LARP_FRAME_WARP_WITH_FG` | off | warp generated frames when FG/MFG is on (the setup script sets it) |
-| `LARP_FRAME_WARP_MAX_DEG` | 1.9 | max warp angle per frame; keep < 2.0 for the clean gather kernel |
+| `LARP_FRAME_WARP_WITH_FG` | off | warp generated frames when FG/MFG is on (`setup-framewarp.ps1` sets `1`) |
+| `LARP_FRAME_WARP_MAX_DEG` | 8.0 | max warp angle per frame when FG is off |
+| `LARP_FRAME_WARP_FG_MAX_DEG` | 3.5 | max pre-FG warp angle (if Post-MFG is disabled) |
+| `LARP_FRAME_WARP_POST_FG_MAX_DEG` | 8.0 | max per-present Post-MFG warp angle |
+| `LARP_FRAME_WARP_GATE` | on | set `0` to disable `GpuLateGate` late matrix updates |
+| `LARP_FRAME_WARP_POST_FG` | on | set `0` to disable Post-MFG swapchain hook |
+| `LARP_FRAME_WARP_POST_FG_BACKEND` | gather | set `ngx` to force NGX Feature 15 scatter on Post-MFG |
+| `LARP_FRAME_WARP_GATHER_ONLY` | off | `1` clamps warp budget to `< 1.85°` |
 | `LARP_FRAME_WARP_INPUT_DELAY_MS` | 0 | aim the warp further into the past to reduce edge smearing |
 | `LARP_FRAME_WARP_TRACE` | off | `1` = per-frame camera/prediction trace in the log |
 
@@ -181,7 +187,8 @@ Get-FileHash .\runtime\nvngx_latewarp.dll -Algorithm SHA256
 
 ## Repo contents
 
-- `setup-framewarp.ps1` — reproducible install/uninstall (hash-verifies the runtime).
+- `setup-framewarp.ps1` — reproducible install/uninstall (hash-verifies the runtime; supports `-ApplyPatch`).
+- `patches\vodka-v0.7.3-reflex2-v5.patch` — Reflex 2 v5 (`GpuLateGate`, Post-MFG DXGI `Present`/`Present1` hook, center-ray ultrawide gather pass, 500 Hz controller support) + restored F10 Picture toggle for VODKA v0.7.3 (`8ae22b0`).
 - `runtime\nvngx_latewarp.dll` — the verified Frame Warp runtime (NVIDIA proprietary,
   runtime 310.7.0; hash and provenance under "Getting the runtime").
 - Verification logs are deliberately **not** committed — raw launch logs contain
